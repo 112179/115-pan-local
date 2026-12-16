@@ -16,9 +16,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show toolchain
+      - name: Select Xcode 26.3 and show toolchain
         run: |
+          xcode=$(ls -d /Applications/Xcode_26.3*.app | sort | tail -n 1)
+          sudo xcode-select -s "$xcode"
           xcodebuild -version
+          swift --version
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Install XcodeGen
