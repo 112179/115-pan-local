@@ -5,8 +5,9 @@ struct AddTaskSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var text: String
-    @State private var folderID = "0"
-    @State private var folderName = "根目录"
+    // 记住上次选择的保存目录，下次打开默认使用它
+    @AppStorage("addTask.folderID") private var folderID = "0"
+    @AppStorage("addTask.folderName") private var folderName = "根目录"
     @State private var showPicker = false
     @State private var busy = false
     @State private var message: String?
