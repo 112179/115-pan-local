@@ -78,3 +78,16 @@ jobs:
           path: out/Pan115Local-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish rolling release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=latest-build
+          SHA=$(git rev-parse --short HEAD)
+          (cd out && shasum -a 256 Pan115Local-unsigned.ipa > Pan115Local-unsigned.ipa.sha256)
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --prerelease --title "最新构建 (main)" --notes "main 分支自动构建"
+          gh release upload "$TAG" out/Pan115Local-unsigned.ipa out/Pan115Local-unsigned.ipa.sha256 --clobber
+          gh release edit "$TAG" --prerelease --title "最新构建 (main)" --notes "main 分支自动构建，commit $SHA，$(date -u '+%Y-%m-%d %H:%M UTC')"
