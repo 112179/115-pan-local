@@ -6,10 +6,15 @@ Xcode 27's compiler handles but Xcode 26.6 gives up on ("unable to type-check
 this expression in reasonable time").  The patch only rewrites that one
 expression into an equivalent, explicitly typed form.
 """
-import glob
-import sys
+import os
+import traceback
 
-PATTERN = "checkouts/AetherEngine/Sources/AetherEngine/Diagnostics/PerFrameBenchmark.swift"
+REL = os.path.join(
+    "Sources", "AetherEngine", "Diagnostics", "PerFrameBenchmark.swift"
+)
+DEFAULT = os.path.join(
+    "build", "SourcePackages", "checkouts", "AetherEngine", REL
+)
 
 OLD = """        return nals.flatMap { nal in
             [UInt8(nal.count >> 24 & 0xFF), UInt8(nal.count >> 16 & 0xFF), UInt8(nal.count >> 8 & 0xFF),
@@ -27,15 +32,36 @@ NEW = """        return nals.flatMap { (nal: [UInt8]) -> [UInt8] in
         }"""
 
 
-def main() -> int:
-    files = glob.glob(f"**/{PATTERN}", recursive=True)
-    if not files:
-        print("patch_aether: PerFrameBenchmark.swift not found, skipping")
+def find_targets():
+    found = []
+    if os.path.isfile(DEFAULT):
+        found.append(DEFAULT)
+    if found:
+        return found
+    # Fallback: walk only the package checkouts, not the whole workspace.
+    for base in ("build/SourcePackages/checkouts", ".build/checkouts"):
+        if not os.path.isdir(base):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(base):
+            if "PerFrameBenchmark.swift" in filenames and "AetherEngine" in dirpath:
+                found.append(os.path.join(dirpath, "PerFrameBenchmark.swift"))
+    return found
+
+
+def main():
+    print(f"patch_aether: cwd={os.getcwd()}")
+    targets = find_targets()
+    if not targets:
+        print("patch_aether: target PerFrameBenchmark.swift not found, skipping")
         return 0
-    for path in files:
-        with open(path, encoding="utf-8") as fh:
+    for path in targets:
+        try:
+            os.chmod(path, 0o644)
+        except OSError:
+            pass
+        with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
-        if "let out: [UInt8] = [" in text and "out.append(contentsOf: nal)" in text:
+        if "out.append(contentsOf: nal)" in text and "let length = nal.count" in text:
             print(f"patch_aether: already patched {path}")
             continue
         if OLD not in text:
@@ -48,4 +74,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        raise

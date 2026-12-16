@@ -45,7 +45,12 @@ jobs:
           xcodebuild -resolvePackageDependencies -project Pan115Local.xcodeproj -scheme Pan115Local -derivedDataPath build
 
       - name: Patch AetherEngine for Xcode 26 type-checker
-        run: python3 ci/patch_aether.py
+        run: |
+          set -o pipefail
+          python3 ci/patch_aether.py 2>&1 | while IFS= read -r line; do
+            line="${line//%/%25}"
+            echo "::notice title=patch::$line"
+          done
 
       - name: Build (code signing disabled)
         run: |
