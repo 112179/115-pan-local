@@ -29,13 +29,20 @@ jobs:
           xcodegen --version
 
       - name: Generate Xcode project
-        run: |
-          xcodegen generate
-          xcodebuild -list -project Pan115Local.xcodeproj
+        run: xcodegen generate
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/SourcePackages
+            ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ hashFiles('project.yml') }}
+          restore-keys: spm-
 
       - name: Resolve Swift packages
         run: |
-          xcodebuild -resolvePackageDependencies -project Pan115Local.xcodeproj -scheme Pan115Local
+          xcodebuild -resolvePackageDependencies -project Pan115Local.xcodeproj -scheme Pan115Local -derivedDataPath build
 
       - name: Build (code signing disabled)
         run: |
@@ -57,7 +64,10 @@ jobs:
         if: failure()
         run: |
           echo "===== compile errors ====="
-          grep -nE "error:" build.log | head -n 80 || true
+          grep -nE "error:|fatal error:" build.log | head -n 30 | while IFS= read -r line; do
+            line="${line//%/%25}"
+            echo "::error title=build::$line"
+          done || true
           echo "===== tail ====="
           tail -n 150 build.log || true
 
