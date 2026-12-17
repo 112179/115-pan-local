@@ -2,7 +2,7 @@
 
 在 iPhone 上扫码登录 115，**直连 115 服务器**浏览网盘、解析直链并播放，不需要任何后端服务器。
 
-> 最新版本：**v1.7.3** —— [下载 Release](https://github.com/112179/115-pan-local/releases/latest)
+> 最新版本：**v1.7.4** —— [下载 Release](https://github.com/112179/115-pan-local/releases/latest)
 
 ## 功能
 
@@ -30,7 +30,7 @@ Release 里是**未签名 IPA**，需要自行签名：
 - 或者 AltStore / SideStore / 自签工具
 
 ```bash
-shasum -a 256 Pan115Local-1.7.3-unsigned.ipa
+shasum -a 256 Pan115Local-1.7.4-unsigned.ipa
 ```
 
 ## 构建
