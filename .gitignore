@@ -1,0 +1,16 @@
+# Xcode / xcodegen
+build/
+*.xcodeproj/
+DerivedData/
+Pan115Local.xcodeproj/
+
+# SwiftPM
+.build/
+.swiftpm/
+
+# xtool
+xtool/
+
+# misc
+.DS_Store
+*.ipa

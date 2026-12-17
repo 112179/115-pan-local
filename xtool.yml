@@ -1,0 +1,5 @@
+# xtool 项目配置（xtool dev build 读取）
+version: 1
+bundleID: com.minis.pan115local
+iconPath: Support/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+infoPath: Support/Info-xtool.plist
