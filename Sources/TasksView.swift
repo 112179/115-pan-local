@@ -11,6 +11,10 @@ struct TasksView: View {
     @State private var showAdd = false
     @State private var seed = ""
     @State private var stat = 12
+    @State private var page = 1
+    @State private var hasMore = false
+    @State private var loadingMore = false
+    @State private var visible = false
 
     var body: some View {
         List {
@@ -60,6 +64,13 @@ struct TasksView: View {
                                     Label("重下", systemImage: "arrow.clockwise")
                                 }
                                 .tint(.green)
+                            } else if stat == 9 {
+                                Button {
+                                    act(task, "restart")
+                                } label: {
+                                    Label("重试", systemImage: "arrow.clockwise")
+                                }
+                                .tint(.green)
                             } else {
                                 Button {
                                     act(task, "pause")
@@ -82,6 +93,21 @@ struct TasksView: View {
                                 Label("删除", systemImage: "trash")
                             }
                         }
+                }
+            }
+
+            if hasMore && !tasks.isEmpty {
+                Section {
+                    Button {
+                        Task { await load(reset: false) }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if loadingMore { ProgressView() } else { Text("加载更多") }
+                            Spacer()
+                        }
+                    }
+                    .disabled(loadingMore)
                 }
             }
         }
@@ -122,9 +148,13 @@ struct TasksView: View {
             Text(pendingDelete?.name ?? "")
         }
         .task(id: stat) {
+            page = 1
+            hasMore = false
             await load()
             await poll()
         }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
     }
 
     private var emptyText: String {
@@ -135,23 +165,37 @@ struct TasksView: View {
         }
     }
 
-    private func load() async {
-        if tasks.isEmpty { loading = true }
+    private func load(reset: Bool = true) async {
+        if reset {
+            if tasks.isEmpty { loading = true }
+        } else {
+            guard !loadingMore else { return }
+            loadingMore = true
+        }
         do {
-            tasks = try await auth.api.tasks(stat: stat)
+            let items = try await auth.api.tasks(page: reset ? 1 : page + 1, stat: stat)
+            if reset {
+                tasks = items
+                page = 1
+            } else {
+                tasks += items
+                page += 1
+            }
+            hasMore = items.count >= 50
             error = nil
         } catch {
-            self.error = error.localizedDescription
-            tasks = []
+            // 保留已加载的列表，只显示错误：轮询时网络瞬断不应该把列表清空
+            self.error = auth.message(for: error)
         }
         loading = false
+        loadingMore = false
     }
 
     private func poll() async {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             if Task.isCancelled { break }
-            guard UIApplication.shared.applicationState == .active else { continue }
+            guard UIApplication.shared.applicationState == .active, visible else { continue }
             await load()
         }
     }
@@ -162,7 +206,7 @@ struct TasksView: View {
                 try await auth.api.taskAction(hash: task.hash.isEmpty ? task.id : task.hash, action: action)
                 await load()
             } catch {
-                self.error = error.localizedDescription
+                self.error = auth.message(for: error)
             }
         }
     }

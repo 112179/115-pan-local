@@ -30,7 +30,7 @@ Release 里是**未签名 IPA**，需要自行签名：
 - 或者 AltStore / SideStore / 自签工具
 
 ```bash
-shasum -a 256 Pan115Local-1.7-unsigned.ipa
+shasum -a 256 Pan115Local-1.7.3-unsigned.ipa
 ```
 
 ## 构建
@@ -43,9 +43,20 @@ xcodebuild -project Pan115Local.xcodeproj -scheme Pan115Local \
   -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO build
 ```
 
-- Runner：`xcode-27`（AetherEngine 需要 Xcode 27）
+- Runner：`macos-26-intel` + Xcode 26.3（`ci/patch_aether.py` 绕过 Xcode 26 的类型检查超时）
 - 依赖：`AetherEngine 7.68+`、`BigInt`（SPM）
-- 产物：未签名 IPA（约 9.5 MB）
+- 产物：未签名 IPA（约 33 MB）
+
+### 用 xtool 交叉编译（Linux，无需 Xcode）
+
+仓库自带 `Package.swift` / `xtool.yml` / `Support/Info-xtool.plist`，可直接用 [xtool](https://github.com/xtool-org/xtool)（1.24+）在 Linux 上编译出同样的未签名 IPA：
+
+```bash
+xtool dev build -c release --ipa
+# 产物：xtool/Pan115Local.ipa
+```
+
+增量编译只需十几秒；`Package.resolved` 已锁定依赖版本。
 
 ## 与 `115-pan-ios` 的关系
 

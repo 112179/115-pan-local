@@ -1,62 +1,71 @@
 import SwiftUI
 import UIKit
+import Observation
 
+/// 播放器状态。
+/// 改用 @Observable（iOS 17+）代替 ObservableObject：SwiftUI 只刷新真正读取了变化字段的子视图；
+/// 再配合 playback(snapshot:) 里的差异判断，暂停或字段没变时不会触发播放页重算。
 @MainActor
-final class LocalSession: ObservableObject, PlayerDelegate {
-    @Published var position: Double = 0
-    @Published var duration: Double = 0
-    @Published var paused = true
-    @Published var ready = false
-    @Published var error: String?
-    @Published var speedBytes: Double = 0
-    @Published var tracks: [MPVTrack] = []
-    @Published var ended = false
-    @Published var bufferPercent: Double = 0
-    @Published var buffering = false
-    @Published var format: String = ""
-    @Published var startupFraction: Double = 0
-    @Published var stageText: String = ""
+@Observable
+final class LocalSession: PlayerDelegate {
+    var position: Double = 0
+    var duration: Double = 0
+    var paused = true
+    var ready = false
+    var error: String?
+    var speedBytes: Double = 0
+    var tracks: [MPVTrack] = []
+    var ended = false
+    var bufferPercent: Double = 0
+    var buffering = false
+    var format: String = ""
+    var startupFraction: Double = 0
+    var stageText: String = ""
 
-    weak var player: AetherPlayerViewController?
-    var scrubbing = false
+    @ObservationIgnored weak var player: AetherPlayerViewController?
+    @ObservationIgnored var scrubbing = false
 
     func playbackReady(_ player: AetherPlayerViewController) {
-        ready = true
-        error = nil
+        if !ready { ready = true }
+        if error != nil { error = nil }
     }
 
+    /// 只在字段真的变化时才写，避免每 0.5s 的 timer 触发无意义的 SwiftUI 刷新
     func playback(_ player: AetherPlayerViewController, snapshot: PlaybackSnapshot) {
-        if snapshot.duration.isFinite, snapshot.duration > 0 {
+        if snapshot.duration.isFinite, snapshot.duration > 0, abs(duration - snapshot.duration) > 0.05 {
             duration = snapshot.duration
         }
         if !scrubbing, snapshot.position.isFinite {
-            position = max(0, snapshot.position)
+            let value = max(0, snapshot.position)
+            if abs(position - value) > 0.01 { position = value }
         }
-        paused = snapshot.paused
-        buffering = snapshot.pausedForCache
-        bufferPercent = snapshot.bufferPercent.isFinite ? snapshot.bufferPercent : 0
-        format = snapshot.format
-        startupFraction = snapshot.startupFraction
-        stageText = snapshot.stageText
-        speedBytes = snapshot.speedBytes.isFinite ? max(0, snapshot.speedBytes) : 0
+        if paused != snapshot.paused { paused = snapshot.paused }
+        if buffering != snapshot.pausedForCache { buffering = snapshot.pausedForCache }
+        let percent = snapshot.bufferPercent.isFinite ? snapshot.bufferPercent : 0
+        if abs(bufferPercent - percent) > 0.05 { bufferPercent = percent }
+        if format != snapshot.format { format = snapshot.format }
+        if abs(startupFraction - snapshot.startupFraction) > 0.001 { startupFraction = snapshot.startupFraction }
+        if stageText != snapshot.stageText { stageText = snapshot.stageText }
+        let speed = snapshot.speedBytes.isFinite ? max(0, snapshot.speedBytes) : 0
+        if abs(speedBytes - speed) > 1 { speedBytes = speed }
     }
 
     func playback(_ player: AetherPlayerViewController, tracks: [MPVTrack]) {
-        self.tracks = tracks
+        if self.tracks != tracks { self.tracks = tracks }
     }
 
     func playbackEnded(_ player: AetherPlayerViewController) {
-        ended = true
+        if !ended { ended = true }
     }
 
     func playback(_ player: AetherPlayerViewController, failed message: String) {
-        error = message
-        ready = false
+        if error != message { error = message }
+        if ready { ready = false }
     }
 }
 
 struct PlayerSurfaceView: UIViewControllerRepresentable {
-    @ObservedObject var session: LocalSession
+    let session: LocalSession
     let url: URL
     let userAgent: String
     let caching: Int
@@ -90,7 +99,7 @@ struct LocalPlayerView: View {
     let pickcode: String
 
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var session = LocalSession()
+    @State private var session = LocalSession()
 
     @State private var resumed = false
 
@@ -100,6 +109,7 @@ struct LocalPlayerView: View {
     @State private var scrubbing = false
     @State private var scrubValue: Double = 0
     @State private var pendingSeek: Double?
+    @State private var pendingSeekTask: Task<Void, Never>?
 
     @State private var hudText: String?
     @State private var hudTask: Task<Void, Never>?
@@ -201,11 +211,6 @@ struct LocalPlayerView: View {
         .onChange(of: speed) { _, value in
             savedSpeed = value
         }
-        .onChange(of: session.position) { _, value in
-            if let target = pendingSeek, abs(value - target) < 2 {
-                pendingSeek = nil
-            }
-        }
         .onChange(of: session.ready) { _, ready in
             if ready, !resumed {
                 resumed = true
@@ -217,6 +222,10 @@ struct LocalPlayerView: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             savePosition()
+            pendingSeekTask?.cancel()
+            hideTask?.cancel()
+            hudTask?.cancel()
+            tapTask?.cancel()
             session.player?.stopPlayback()
             PlayerOrientation.apply(.portrait, force: PlayerOrientation.isLandscape)
         }
@@ -224,159 +233,24 @@ struct LocalPlayerView: View {
 
     private var controls: some View {
         VStack(spacing: 0) {
-            topBar
+            PlayerTopBarView(session: session,
+                             title: title,
+                             onClose: { closePlayer() },
+                             onShowTracks: { showTracks = true })
             Spacer(minLength: 0)
-            bottomBar
+            PlayerBottomBarView(session: session,
+                                pendingSeek: pendingSeek,
+                                speed: speed,
+                                onScrub: handleScrub,
+                                onSelectSpeed: { value in
+                                    speed = value
+                                    session.player?.setSpeed(value)
+                                },
+                                onSeekBy: { delta in session.player?.seek(by: delta) },
+                                onTogglePause: { session.player?.togglePause() },
+                                onToggleOrientation: { PlayerOrientation.toggle() })
         }
         .foregroundStyle(.white)
-    }
-
-    private var topBar: some View {
-        HStack(spacing: 12) {
-            Button { closePlayer() } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .bold))
-                    .frame(width: 34, height: 34)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-
-                HStack(spacing: 8) {
-                    if session.speedBytes > 0 {
-                        HStack(spacing: 2) {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 7, weight: .heavy))
-                            Text(NetSpeedText.text(session.speedBytes))
-                                .font(.system(size: 9, weight: .semibold))
-                                .monospacedDigit()
-                        }
-                        .foregroundStyle(.white.opacity(0.8))
-                    }
-                    if !session.format.isEmpty {
-                        Text(session.format)
-                            .font(.system(size: 9, weight: .heavy))
-                            .tracking(0.6)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.white.opacity(0.18), in: Capsule())
-                            .overlay(Capsule().stroke(.white.opacity(0.35), lineWidth: 0.5))
-                    }
-
-                }
-            }
-
-            Spacer(minLength: 0)
-
-            Button {
-                showTracks = true
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 34, height: 34)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 24)
-        .background(
-            LinearGradient(colors: [.black.opacity(0.85), .black.opacity(0.4), .clear],
-                           startPoint: .top, endPoint: .bottom)
-        )
-    }
-
-    private var bottomBar: some View {
-        VStack(spacing: 12) {
-            PlayerScrubBar(position: displayPosition,
-                           duration: max(session.duration, 0.01),
-                           buffered: session.bufferPercent,
-                           onEditing: handleScrub)
-                .padding(.horizontal, 2)
-
-            HStack {
-                Text(PlayerTime.text(displayPosition))
-                    .font(.system(size: 11, weight: .medium))
-                    .monospacedDigit()
-                Spacer()
-                Text(PlayerTime.text(session.duration))
-                    .font(.system(size: 11, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.6))
-            }
-            .padding(.horizontal, 6)
-
-            HStack(spacing: 0) {
-                Menu {
-                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { value in
-                        Button {
-                            speed = value
-                            session.player?.setSpeed(value)
-                        } label: {
-                            Label(String(format: "%g×", value),
-                                  systemImage: abs(speed - value) < 0.01 ? "checkmark" : "gauge")
-                        }
-                    }
-                } label: {
-                    Text(String(format: "%g×", speed))
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 58, height: 32)
-                        .background(.ultraThinMaterial, in: Capsule())
-                }
-
-                Spacer(minLength: 0)
-
-                Button { session.player?.seek(by: -15) } label: {
-                    Image(systemName: "gobackward.15")
-                        .font(.system(size: 25, weight: .regular))
-                        .frame(width: 48, height: 48)
-                }
-
-                Spacer(minLength: 0)
-
-                Button { session.player?.togglePause() } label: {
-                    Image(systemName: session.paused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 25, weight: .semibold))
-                        .offset(x: session.paused ? 2 : 0)
-                        .frame(width: 62, height: 62)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 0.5))
-                }
-
-                Spacer(minLength: 0)
-
-                Button { session.player?.seek(by: 15) } label: {
-                    Image(systemName: "goforward.15")
-                        .font(.system(size: 25, weight: .regular))
-                        .frame(width: 48, height: 48)
-                }
-
-                Spacer(minLength: 0)
-
-                Button { PlayerOrientation.toggle() } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 58, height: 32)
-                        .background(.ultraThinMaterial, in: Capsule())
-                }
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 24)
-        .padding(.bottom, 26)
-        .background(
-            LinearGradient(colors: [.clear, .black.opacity(0.55), .black.opacity(0.88)],
-                           startPoint: .top, endPoint: .bottom)
-        )
-    }
-
-    private var displayPosition: Double {
-        if let pendingSeek { return pendingSeek }
-        return session.position
     }
 
     private func handleScrub(_ begin: Bool, _ value: Double) {
@@ -384,21 +258,33 @@ struct LocalPlayerView: View {
             scrubbing = true
             session.scrubbing = true
             hideTask?.cancel()
+            pendingSeekTask?.cancel()
         } else {
             scrubbing = false
             session.scrubbing = false
             pendingSeek = value
             session.player?.seek(to: value)
-            clearPendingLater(value)
+            clearPendingWhenArrived(value)
             scheduleHide()
         }
     }
 
-    private func clearPendingLater(_ target: Double) {
-        Task {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            if let pending = pendingSeek, abs(pending - target) < 0.01 {
-                pendingSeek = nil
+    /// 等播放位置追上拖动目标（或 4 秒超时）后清掉 pendingSeek。
+    /// 用轮询而不是在 body 里 onChange(session.position)，避免每 0.5s 的位置更新让整个播放页失效。
+    private func clearPendingWhenArrived(_ target: Double) {
+        pendingSeekTask?.cancel()
+        pendingSeekTask = Task {
+            let deadline = Date().addingTimeInterval(4)
+            while !Task.isCancelled, Date() < deadline {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if Task.isCancelled { return }
+                if abs(session.position - target) < 2 { break }
+            }
+            if Task.isCancelled { return }
+            await MainActor.run {
+                if let pending = pendingSeek, abs(pending - target) < 0.01 {
+                    pendingSeek = nil
+                }
             }
         }
     }
@@ -539,10 +425,180 @@ struct LocalPlayerView: View {
     }
 }
 
+/// 顶部控制条：只读取网速 / HDR 格式，位置 tick 不会让它重算
+private struct PlayerTopBarView: View {
+    let session: LocalSession
+    let title: String
+    let onClose: () -> Void
+    let onShowTracks: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button { onClose() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .bold))
+                    .frame(width: 34, height: 34)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .accessibilityLabel("关闭播放器")
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+
+                HStack(spacing: 8) {
+                    if session.speedBytes > 0 {
+                        HStack(spacing: 2) {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 7, weight: .heavy))
+                            Text(NetSpeedText.text(session.speedBytes))
+                                .font(.system(size: 9, weight: .semibold))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(.white.opacity(0.8))
+                    }
+                    if !session.format.isEmpty {
+                        Text(session.format)
+                            .font(.system(size: 9, weight: .heavy))
+                            .tracking(0.6)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.white.opacity(0.18), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.35), lineWidth: 0.5))
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            Button { onShowTracks() } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 34, height: 34)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .accessibilityLabel("播放选项")
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 24)
+        .background(
+            LinearGradient(colors: [.black.opacity(0.85), .black.opacity(0.4), .clear],
+                           startPoint: .top, endPoint: .bottom)
+        )
+    }
+}
+
+/// 底部控制条：进度 / 缓冲 / 播放按钮都在这里，0.5s 的位置更新只让这个子视图刷新
+private struct PlayerBottomBarView: View {
+    let session: LocalSession
+    let pendingSeek: Double?
+    let speed: Double
+    let onScrub: (Bool, Double) -> Void
+    let onSelectSpeed: (Double) -> Void
+    let onSeekBy: (Double) -> Void
+    let onTogglePause: () -> Void
+    let onToggleOrientation: () -> Void
+
+    private var displayPosition: Double {
+        if let pendingSeek { return pendingSeek }
+        return session.position
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            PlayerScrubBar(position: displayPosition,
+                           duration: max(session.duration, 0.01),
+                           buffered: session.bufferPercent,
+                           onEditing: onScrub)
+                .padding(.horizontal, 2)
+
+            HStack {
+                Text(PlayerTime.text(displayPosition))
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                Spacer()
+                Text(PlayerTime.text(session.duration))
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            .padding(.horizontal, 6)
+
+            HStack(spacing: 0) {
+                Menu {
+                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { value in
+                        Button {
+                            onSelectSpeed(value)
+                        } label: {
+                            Label(String(format: "%g×", value),
+                                  systemImage: abs(speed - value) < 0.01 ? "checkmark" : "gauge")
+                        }
+                    }
+                } label: {
+                    Text(String(format: "%g×", speed))
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 58, height: 32)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+
+                Spacer(minLength: 0)
+
+                Button { onSeekBy(-15) } label: {
+                    Image(systemName: "gobackward.15")
+                        .font(.system(size: 25, weight: .regular))
+                        .frame(width: 48, height: 48)
+                }
+                .accessibilityLabel("后退 15 秒")
+
+                Spacer(minLength: 0)
+
+                Button { onTogglePause() } label: {
+                    Image(systemName: session.paused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 25, weight: .semibold))
+                        .offset(x: session.paused ? 2 : 0)
+                        .frame(width: 62, height: 62)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 0.5))
+                }
+                .accessibilityLabel(session.paused ? "播放" : "暂停")
+
+                Spacer(minLength: 0)
+
+                Button { onSeekBy(15) } label: {
+                    Image(systemName: "goforward.15")
+                        .font(.system(size: 25, weight: .regular))
+                        .frame(width: 48, height: 48)
+                }
+                .accessibilityLabel("前进 15 秒")
+
+                Spacer(minLength: 0)
+
+                Button { onToggleOrientation() } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 58, height: 32)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                .accessibilityLabel("切换横竖屏")
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 24)
+        .padding(.bottom, 26)
+        .background(
+            LinearGradient(colors: [.clear, .black.opacity(0.55), .black.opacity(0.88)],
+                           startPoint: .top, endPoint: .bottom)
+        )
+    }
+}
+
 /// 音轨 / 字幕 / 画面选项面板。
 /// 之前用系统 Menu，字幕轨道多时菜单不可滚动，改为可滚动的 List sheet。
 struct TrackPickerSheet: View {
-    @ObservedObject var session: LocalSession
+    let session: LocalSession
     @Environment(\.dismiss) private var dismiss
 
     @State private var detent: PresentationDetent = .large

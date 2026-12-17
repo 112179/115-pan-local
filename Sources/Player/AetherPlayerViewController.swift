@@ -345,7 +345,10 @@ final class AetherPlayerViewController: UIViewController {
     private func startTimer() {
         timer?.invalidate()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.report() }
+            Task { @MainActor in
+                guard let self, self.engine?.state != .idle else { return }
+                self.report()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -354,31 +357,114 @@ final class AetherPlayerViewController: UIViewController {
 
 // MARK: - 字幕绘制
 
-/// 把引擎解出的字幕 cue（文本 / 富文本 / PGS 位图）画在视频上
+/// 把引擎解出的字幕 cue（文本 / 富文本 / PGS 位图）画在视频上。
+///
+/// 优化：以前每个时钟 tick 都会 `cues.filter` 全量扫描并重新排版；现在 cues 按开始时间排序，
+/// 只维护「当前显示的 cue 集合」，集合不变就不重绘；attributed string 与文本排版结果按 cue 缓存，
+/// 只有 bounds 变化（转屏等）才重新计算。
 final class SubtitleOverlayView: UIView {
     var cues: [SubtitleCue] = [] {
-        didSet { setNeedsDisplay() }
+        didSet {
+            sortedCues = cues.sorted { $0.startTime < $1.startTime }
+            active = []
+            activeIDs = []
+            nextIndex = 0
+            lastTime = -.greatestFiniteMagnitude
+            textCache.removeAll()
+            layoutCache.removeAll()
+            refreshActive()
+            commitActive()
+        }
     }
     var time: Double = 0 {
         didSet {
-            if abs(time - oldValue) > 0.001 { setNeedsDisplay() }
+            guard abs(time - oldValue) > 0.0001 else { return }
+            refreshActive()
         }
     }
 
+    private var sortedCues: [SubtitleCue] = []
+    private var active: [SubtitleCue] = []
+    private var activeIDs: [Int] = []
+    private var nextIndex = 0
+    private var lastTime: Double = -.greatestFiniteMagnitude
+    private var textCache: [Int: NSAttributedString] = [:]
+    private var layoutCache: [Int: CGRect] = [:]
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if !layoutCache.isEmpty {
+            layoutCache.removeAll()
+            setNeedsDisplay()
+        }
+    }
+
+    /// 维护 active 集合：时间前进时只把新开始的 cue 加进来、把结束的移除；回退（seek）时重建一次。
+    private func refreshActive() {
+        let now = time
+        if now < lastTime {
+            active = sortedCues.filter { now >= $0.startTime && now < $0.endTime }
+            nextIndex = firstIndex(startingAfter: now)
+            commitActive()
+        } else {
+            var changed = false
+            while nextIndex < sortedCues.count, sortedCues[nextIndex].startTime <= now {
+                let cue = sortedCues[nextIndex]
+                if cue.endTime > now {
+                    active.append(cue)
+                    changed = true
+                }
+                nextIndex += 1
+            }
+            if active.contains(where: { $0.endTime <= now }) {
+                active.removeAll { $0.endTime <= now }
+                changed = true
+            }
+            if changed { commitActive() }
+        }
+        lastTime = now
+    }
+
+    private func firstIndex(startingAfter now: Double) -> Int {
+        var lo = 0
+        var hi = sortedCues.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sortedCues[mid].startTime <= now { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    /// 只有「当前显示的 cue 集合」变了才触发重绘
+    private func commitActive() {
+        let ids = active.map(\.id)
+        guard ids != activeIDs else { return }
+        activeIDs = ids
+        setNeedsDisplay()
+    }
+
     override func draw(_ rect: CGRect) {
-        let active = cues.filter { time >= $0.startTime && time < $0.endTime }
         guard !active.isEmpty, let context = UIGraphicsGetCurrentContext() else { return }
 
         for cue in active {
             switch cue.body {
             case .text(let text):
-                draw(text: styled(text), placement: cue.placement)
+                let styledText = cachedText(for: cue) { styled(text) }
+                draw(text: styledText, placement: cue.placement, id: cue.id)
             case .richText(let runs):
-                draw(text: attributed(from: runs), placement: cue.placement)
+                let rich = cachedText(for: cue) { attributed(from: runs) }
+                draw(text: rich, placement: cue.placement, id: cue.id)
             case .image(let image):
                 draw(image: image, in: context)
             }
         }
+    }
+
+    private func cachedText(for cue: SubtitleCue, make: () -> NSAttributedString) -> NSAttributedString {
+        if let cached = textCache[cue.id] { return cached }
+        let made = make()
+        textCache[cue.id] = made
+        return made
     }
 
     private func styled(_ text: String) -> NSAttributedString {
@@ -413,31 +499,36 @@ final class SubtitleOverlayView: UIView {
         return result
     }
 
-    private func draw(text: NSAttributedString, placement: SubtitleTextPlacement?) {
-        let maxWidth = bounds.width - 48
-        let width = min(maxWidth, text.boundingRect(with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
-                                                   options: [.usesLineFragmentOrigin, .usesFontLeading],
-                                                   context: nil).width + 8)
-        let size = text.boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
-                                     options: [.usesLineFragmentOrigin, .usesFontLeading],
-                                     context: nil).size
-
-        var rect: CGRect
-        if let anchor = placement?.position {
-            let alignment = placement?.alignment ?? 2
-            let column = (alignment - 1) % 3   // 0 left, 1 center, 2 right
-            let row = (alignment - 1) / 3      // 0 bottom, 1 middle, 2 top
-            let x = anchor.x * bounds.width
-            let y = anchor.y * bounds.height
-            let originX = column == 0 ? x : (column == 2 ? x - size.width : x - size.width / 2)
-            let originY = row == 0 ? y - size.height : (row == 2 ? y : y - size.height / 2)
-            rect = CGRect(x: originX, y: originY, width: size.width, height: size.height)
+    private func draw(text: NSAttributedString, placement: SubtitleTextPlacement?, id: Int) {
+        let rect: CGRect
+        if let cached = layoutCache[id] {
+            rect = cached
         } else {
-            let margin = max(24, bounds.height * 0.075)
-            rect = CGRect(x: (bounds.width - size.width) / 2,
-                          y: bounds.height - size.height - margin,
-                          width: size.width,
-                          height: size.height)
+            let maxWidth = bounds.width - 48
+            let width = min(maxWidth, text.boundingRect(with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+                                                       options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                                       context: nil).width + 8)
+            let size = text.boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                                         options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                         context: nil).size
+
+            if let anchor = placement?.position {
+                let alignment = placement?.alignment ?? 2
+                let column = (alignment - 1) % 3   // 0 left, 1 center, 2 right
+                let row = (alignment - 1) / 3      // 0 bottom, 1 middle, 2 top
+                let x = anchor.x * bounds.width
+                let y = anchor.y * bounds.height
+                let originX = column == 0 ? x : (column == 2 ? x - size.width : x - size.width / 2)
+                let originY = row == 0 ? y - size.height : (row == 2 ? y : y - size.height / 2)
+                rect = CGRect(x: originX, y: originY, width: size.width, height: size.height)
+            } else {
+                let margin = max(24, bounds.height * 0.075)
+                rect = CGRect(x: (bounds.width - size.width) / 2,
+                              y: bounds.height - size.height - margin,
+                              width: size.width,
+                              height: size.height)
+            }
+            layoutCache[id] = rect
         }
         text.draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
     }

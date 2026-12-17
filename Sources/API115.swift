@@ -36,12 +36,47 @@ enum API115Error: LocalizedError {
     case message(String)
     case http(Int)
     case data(String)
+    case sessionExpired
 
     var errorDescription: String? {
         switch self {
         case .message(let text), .data(let text): return text
         case .http(let code): return "服务器返回 HTTP \(code)"
+        case .sessionExpired: return "登录已失效，请重新扫码登录"
         }
+    }
+}
+
+/// 已解析直链的短期缓存：同一 pickcode 5 分钟内复用，避免每次点视频都重新跑一遍 RSA/AES。
+/// 115 直链本身有时效，过期后（播放失败）缓存也会在 TTL 后失效。
+final class DirectLinkCache: @unchecked Sendable {
+    static let shared = DirectLinkCache()
+
+    private let lock = NSLock()
+    private var entries: [String: (url: URL, at: Date)] = [:]
+    private let ttl: TimeInterval = 300
+
+    func get(_ pickcode: String) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[pickcode] else { return nil }
+        if Date().timeIntervalSince(entry.at) > ttl {
+            entries.removeValue(forKey: pickcode)
+            return nil
+        }
+        return entry.url
+    }
+
+    func set(_ pickcode: String, _ url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[pickcode] = (url, Date())
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll()
     }
 }
 
@@ -97,10 +132,12 @@ struct API115 {
     }
 
     private func checkState(_ obj: [String: Any]) throws -> [String: Any] {
-        if let state = obj["state"] as? Bool, state == false {
-            throw API115Error.message(failureText(obj))
-        }
-        if let state = obj["state"] as? Int, state == 0 {
+        let failed = (obj["state"] as? Bool) == false || (obj["state"] as? Int) == 0
+        if failed {
+            // 990001 = 会话失效：交给 AuthStore 统一登出、引导重新扫码
+            if (obj["errno"] as? NSNumber)?.intValue == 990001 {
+                throw API115Error.sessionExpired
+            }
             throw API115Error.message(failureText(obj))
         }
         return obj
@@ -206,7 +243,7 @@ struct API115 {
         return (parseFiles(list), total)
     }
 
-    func search(keyword: String, cid: String = "0", offset: Int = 0, limit: Int = 100) async throws -> [DirectFile] {
+    func search(keyword: String, cid: String = "0", offset: Int = 0, limit: Int = 100) async throws -> (items: [DirectFile], total: Int) {
         var comp = URLComponents(string: "https://webapi.115.com/files/search")!
         comp.queryItems = [
             URLQueryItem(name: "aid", value: "1"),
@@ -219,7 +256,8 @@ struct API115 {
         guard http.statusCode == 200 else { throw API115Error.http(http.statusCode) }
         let obj = try checkState(json(data))
         let list = (obj["data"] as? [[String: Any]]) ?? []
-        return parseFiles(list)
+        let total = (obj["count"] as? NSNumber)?.intValue ?? list.count
+        return (parseFiles(list), total)
     }
 
     private func parseFiles(_ list: [[String: Any]]) -> [DirectFile] {
@@ -395,6 +433,7 @@ struct API115 {
     // MARK: - 直链
 
     func downloadURL(pickcode: String) async throws -> URL {
+        if let cached = DirectLinkCache.shared.get(pickcode) { return cached }
         let uid = userId
         guard !uid.isEmpty else { throw API115Error.data("登录态里没有 UID") }
 
@@ -451,6 +490,7 @@ struct API115 {
               let url = URL(string: urlString) else {
             throw API115Error.data("直链解析失败")
         }
+        DirectLinkCache.shared.set(pickcode, url)
         return url
     }
 }

@@ -115,7 +115,7 @@ struct AddTaskSheet: View {
                 message = last
                 text = ""
             } catch {
-                self.error = error.localizedDescription
+                self.error = auth.message(for: error)
             }
             busy = false
         }
@@ -234,7 +234,7 @@ struct FolderLevel: View {
                 await load()
                 error = nil
             } catch {
-                self.error = error.localizedDescription
+                self.error = auth.message(for: error)
             }
             creating = false
         }
@@ -247,7 +247,7 @@ struct FolderLevel: View {
             folders = result.items.filter { $0.isDir }
             error = nil
         } catch {
-            self.error = error.localizedDescription
+            self.error = auth.message(for: error)
         }
         loading = false
     }

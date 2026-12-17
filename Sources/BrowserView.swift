@@ -41,6 +41,9 @@ struct BrowserList: View {
     @State private var filter: FileFilter = .all
     @State private var query = ""
     @State private var searchResults: [DirectFile]?
+    @State private var searchScope = 0          // 0 当前目录 / 1 全盘
+    @State private var searchTotal = 0
+    @State private var searchingMore = false
 
     @State private var renameTarget: DirectFile?
     @State private var renameText = ""
@@ -49,7 +52,7 @@ struct BrowserList: View {
     @State private var showNewFolder = false
     @State private var newFolderName = ""
 
-    private let pageSize = 100
+    private let pageSize = 500
 
     var body: some View {
         List {
@@ -73,9 +76,21 @@ struct BrowserList: View {
             }
 
             if let results = searchResults {
-                Section("搜索结果（\(results.count)）") {
+                Section("搜索结果（\(results.count)/\(max(searchTotal, results.count))）") {
                     ForEach(results) { item in
                         row(for: item)
+                    }
+                    if results.count < searchTotal {
+                        Button {
+                            Task { await searchMore() }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if searchingMore { ProgressView() } else { Text("加载更多") }
+                                Spacer()
+                            }
+                        }
+                        .disabled(searchingMore)
                     }
                 }
             } else {
@@ -103,12 +118,22 @@ struct BrowserList: View {
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: "搜索当前目录")
+        .searchScopes($searchScope) {
+            Text("当前目录").tag(0)
+            Text("全盘").tag(1)
+        }
         .onSubmit(of: .search) {
             Task { await doSearch() }
         }
         .onChange(of: query) { _, value in
             if value.isEmpty {
                 searchResults = nil
+                searchTotal = 0
+            }
+        }
+        .onChange(of: searchScope) { _, _ in
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Task { await doSearch() }
             }
         }
         .toolbar {
@@ -268,7 +293,7 @@ struct BrowserList: View {
             total = max(result.total, items.count)
             error = nil
         } catch {
-            self.error = error.localizedDescription
+            self.error = auth.message(for: error)
         }
         loading = false
     }
@@ -281,12 +306,40 @@ struct BrowserList: View {
         }
         loading = true
         do {
-            searchResults = try await auth.api.search(keyword: keyword, cid: cid)
+            let result = try await auth.api.search(keyword: keyword,
+                                                   cid: searchScope == 1 ? "0" : cid,
+                                                   offset: 0,
+                                                   limit: pageSize)
+            searchResults = result.items
+            searchTotal = max(result.total, result.items.count)
             error = nil
         } catch {
-            self.error = error.localizedDescription
+            self.error = auth.message(for: error)
         }
         loading = false
+    }
+
+    private func searchMore() async {
+        guard let current = searchResults, !searchingMore else { return }
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return }
+        searchingMore = true
+        do {
+            let result = try await auth.api.search(keyword: keyword,
+                                                   cid: searchScope == 1 ? "0" : cid,
+                                                   offset: current.count,
+                                                   limit: pageSize)
+            if result.items.isEmpty {
+                searchTotal = current.count
+            } else {
+                searchResults = current + result.items
+                searchTotal = max(result.total, (searchResults ?? []).count)
+            }
+            error = nil
+        } catch {
+            self.error = auth.message(for: error)
+        }
+        searchingMore = false
     }
 
     private func commitRename() {
@@ -299,7 +352,7 @@ struct BrowserList: View {
                 try await auth.api.rename(id: target.id, name: name)
                 await load(reset: true)
             } catch {
-                self.error = error.localizedDescription
+                self.error = auth.message(for: error)
             }
         }
     }
@@ -312,7 +365,7 @@ struct BrowserList: View {
                 try await auth.api.mkdir(name: name, pid: cid)
                 await load(reset: true)
             } catch {
-                self.error = error.localizedDescription
+                self.error = auth.message(for: error)
             }
         }
     }
@@ -325,7 +378,7 @@ struct BrowserList: View {
                 try await auth.api.delete(id: target.id)
                 await load(reset: true)
             } catch {
-                self.error = error.localizedDescription
+                self.error = auth.message(for: error)
             }
         }
     }
@@ -338,7 +391,7 @@ struct BrowserList: View {
                 try await auth.api.move(id: target.id, to: cid)
                 await load(reset: true)
             } catch {
-                self.error = error.localizedDescription
+                self.error = auth.message(for: error)
             }
         }
     }
@@ -352,7 +405,7 @@ struct BrowserList: View {
                 let url = try await auth.api.downloadURL(pickcode: item.pickcode)
                 target = PlayerTarget(title: item.name, url: url, pickcode: item.pickcode)
             } catch {
-                self.error = error.localizedDescription
+                self.error = auth.message(for: error)
             }
             resolving = false
         }

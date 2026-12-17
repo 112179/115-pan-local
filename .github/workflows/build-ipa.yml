@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
   workflow_dispatch:
 
 permissions:
@@ -100,7 +105,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Pan115LocalLocal-unsigned-ipa
+          name: Pan115Local-unsigned-ipa
           path: out/Pan115Local-unsigned.ipa
           if-no-files-found: error
           retention-days: 30

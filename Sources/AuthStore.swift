@@ -14,8 +14,10 @@ enum Keychain {
         SecItemDelete(query as CFDictionary)
         var add = query
         add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
+        // ThisDeviceOnly：登录态不进 iCloud 备份/迁移
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(add as CFDictionary, nil)
+        if status != errSecSuccess { print("Keychain save failed: \(status)") }
     }
 
     static func read(_ key: String) -> String? {
@@ -93,5 +95,15 @@ final class AuthStore: ObservableObject {
     func logout() {
         cookie = ""
         Keychain.delete("cookie115")
+        DirectLinkCache.shared.clear()
+    }
+
+    /// 把错误转成用户可读文案；会话失效（errno 990001）时自动登出回到扫码页
+    func message(for error: Error) -> String {
+        if case API115Error.sessionExpired = error {
+            logout()
+            return "登录已失效，请重新扫码登录"
+        }
+        return error.localizedDescription
     }
 }
