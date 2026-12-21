@@ -9,6 +9,7 @@ struct AddTaskSheet: View {
     @AppStorage("addTask.folderID") private var folderID = "0"
     @AppStorage("addTask.folderName") private var folderName = "根目录"
     @State private var showPicker = false
+    @State private var pickerStart: DirRoute?
     @ObservedObject private var favorites = FolderFavorites.shared
     @State private var busy = false
     @State private var message: String?
@@ -35,6 +36,7 @@ struct AddTaskSheet: View {
 
                 Section("保存到") {
                     Button {
+                        pickerStart = nil
                         showPicker = true
                     } label: {
                         HStack {
@@ -49,11 +51,11 @@ struct AddTaskSheet: View {
                 }
 
                 if !favorites.items.isEmpty {
-                    Section("收藏的文件夹") {
+                    Section {
                         ForEach(favorites.items) { fav in
                             Button {
-                                folderID = fav.id
-                                folderName = fav.name
+                                pickerStart = DirRoute(id: fav.id, name: fav.name)
+                                showPicker = true
                             } label: {
                                 HStack {
                                     Image(systemName: "star.fill").foregroundStyle(.yellow)
@@ -62,9 +64,16 @@ struct AddTaskSheet: View {
                                     if fav.id == folderID {
                                         Image(systemName: "checkmark.circle.fill").foregroundStyle(.blue)
                                     }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
                                 }
                             }
                         }
+                    } header: {
+                        Text("收藏的文件夹")
+                    } footer: {
+                        Text("点按进入该文件夹，可在里面选它或它的子文件夹作为保存位置。")
                     }
                 }
 
@@ -103,8 +112,8 @@ struct AddTaskSheet: View {
                     Button("关闭") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showPicker) {
-                FolderPicker { cid, name in
+            .sheet(isPresented: $showPicker, onDismiss: { pickerStart = nil }) {
+                FolderPicker(start: pickerStart) { cid, name in
                     folderID = cid
                     folderName = name
                 }
@@ -191,9 +200,16 @@ struct FolderPicker: View {
     @Environment(\.dismiss) private var dismiss
 
     let onPick: (String, String) -> Void
+    @State private var path: [DirRoute]
+
+    /// start 不为空时直接进入该文件夹（用于从收藏列表点进来）
+    init(start: DirRoute? = nil, onPick: @escaping (String, String) -> Void) {
+        self.onPick = onPick
+        _path = State(initialValue: start.map { [$0] } ?? [])
+    }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             FolderLevel(cid: "0", name: "根目录", onPick: pick)
                 .navigationTitle("选择文件夹")
                 .navigationBarTitleDisplayMode(.inline)
@@ -252,9 +268,7 @@ struct FolderLevel: View {
             if !favorites.items.isEmpty {
                 Section("收藏的文件夹") {
                     ForEach(favorites.items) { fav in
-                        Button {
-                            onPick(fav.id, fav.name)
-                        } label: {
+                        NavigationLink(value: DirRoute(id: fav.id, name: fav.name)) {
                             HStack {
                                 Image(systemName: "star.fill").foregroundStyle(.yellow)
                                 Text(fav.name).foregroundStyle(.primary)
