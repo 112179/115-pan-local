@@ -9,6 +9,7 @@ struct AddTaskSheet: View {
     @AppStorage("addTask.folderID") private var folderID = "0"
     @AppStorage("addTask.folderName") private var folderName = "根目录"
     @State private var showPicker = false
+    @ObservedObject private var favorites = FolderFavorites.shared
     @State private var busy = false
     @State private var message: String?
     @State private var error: String?
@@ -43,6 +44,26 @@ struct AddTaskSheet: View {
                             Image(systemName: "chevron.right")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+
+                if !favorites.items.isEmpty {
+                    Section("收藏的文件夹") {
+                        ForEach(favorites.items) { fav in
+                            Button {
+                                folderID = fav.id
+                                folderName = fav.name
+                            } label: {
+                                HStack {
+                                    Image(systemName: "star.fill").foregroundStyle(.yellow)
+                                    Text(fav.name).foregroundStyle(.primary)
+                                    Spacer()
+                                    if fav.id == folderID {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.blue)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -122,6 +143,49 @@ struct AddTaskSheet: View {
     }
 }
 
+struct FavoriteFolder: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+}
+
+/// 云下载保存位置的收藏夹（持久化到 UserDefaults）
+final class FolderFavorites: ObservableObject {
+    static let shared = FolderFavorites()
+    private static let storageKey = "addTask.favoriteFolders"
+
+    @Published private(set) var items: [FavoriteFolder] = []
+
+    init() {
+        guard let data = UserDefaults.standard.data(forKey: Self.storageKey),
+              let list = try? JSONDecoder().decode([FavoriteFolder].self, from: data) else { return }
+        items = list
+    }
+
+    func isFavorite(_ id: String) -> Bool {
+        items.contains { $0.id == id }
+    }
+
+    func toggle(id: String, name: String) {
+        if let index = items.firstIndex(where: { $0.id == id }) {
+            items.remove(at: index)
+        } else {
+            items.append(FavoriteFolder(id: id, name: name))
+        }
+        persist()
+    }
+
+    func remove(_ id: String) {
+        items.removeAll { $0.id == id }
+        persist()
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
 struct FolderPicker: View {
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.dismiss) private var dismiss
@@ -157,6 +221,7 @@ struct FolderLevel: View {
     let cid: String
     let name: String
     let onPick: (String, String) -> Void
+    @ObservedObject var favorites = FolderFavorites.shared
 
     @State private var folders: [DirectFile] = []
     @State private var loading = false
@@ -172,6 +237,41 @@ struct FolderLevel: View {
                     onPick(cid, name)
                 } label: {
                     Label("保存到「\(name)」", systemImage: "checkmark.circle")
+                }
+                if cid != "0" {
+                    Button {
+                        favorites.toggle(id: cid, name: name)
+                    } label: {
+                        Label(favorites.isFavorite(cid) ? "已收藏此文件夹（点按取消）" : "收藏此文件夹",
+                              systemImage: favorites.isFavorite(cid) ? "star.fill" : "star")
+                            .foregroundStyle(favorites.isFavorite(cid) ? Color.yellow : Color.primary)
+                    }
+                }
+            }
+
+            if !favorites.items.isEmpty {
+                Section("收藏的文件夹") {
+                    ForEach(favorites.items) { fav in
+                        Button {
+                            onPick(fav.id, fav.name)
+                        } label: {
+                            HStack {
+                                Image(systemName: "star.fill").foregroundStyle(.yellow)
+                                Text(fav.name).foregroundStyle(.primary)
+                                Spacer()
+                                if fav.id == cid {
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.blue)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                favorites.remove(fav.id)
+                            } label: {
+                                Label("取消收藏", systemImage: "star.slash")
+                            }
+                        }
+                    }
                 }
             }
 
@@ -203,7 +303,32 @@ struct FolderLevel: View {
                 }
                 ForEach(folders) { folder in
                     NavigationLink(value: DirRoute(id: folder.id, name: folder.name)) {
-                        FolderRow(name: folder.name)
+                        HStack(spacing: 8) {
+                            FolderRow(name: folder.name)
+                            Spacer(minLength: 0)
+                            if favorites.isFavorite(folder.id) {
+                                Image(systemName: "star.fill")
+                                    .font(.footnote)
+                                    .foregroundStyle(.yellow)
+                            }
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if favorites.isFavorite(folder.id) {
+                            Button {
+                                favorites.remove(folder.id)
+                            } label: {
+                                Label("取消收藏", systemImage: "star.slash")
+                            }
+                            .tint(.gray)
+                        } else {
+                            Button {
+                                favorites.toggle(id: folder.id, name: folder.name)
+                            } label: {
+                                Label("收藏", systemImage: "star")
+                            }
+                            .tint(.yellow)
+                        }
                     }
                 }
                 if !loading && folders.isEmpty && error == nil {
