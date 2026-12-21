@@ -7,8 +7,19 @@ struct QRLoginView: View {
     @State private var token: QRToken?
     @State private var status = 0
     @State private var message = ""
+    @State private var hint = ""
     @State private var loading = false
+    @State private var networkError = false
+    @State private var autoRefreshCount = 0
+    /// 每次重新取码自增，用来作废旧轮询任务的结果，避免旧任务把状态写回界面
+    @State private var generation = 0
     @State private var pollTask: Task<Void, Never>?
+
+    /// 服务端明确返回「二维码已过期」时最多自动换码的次数
+    private let maxAutoRefresh = 3
+    private let pollInterval: UInt64 = 1_500_000_000
+    /// 单个二维码最多轮询次数（约 3 分钟），到点停下等用户手动刷新，不无限请求
+    private let maxPollsPerCode = 120
 
     var body: some View {
         NavigationStack {
@@ -35,6 +46,13 @@ struct QRLoginView: View {
                     .multilineTextAlignment(.center)
                     .foregroundStyle(status == 2 ? Color.green : Color.secondary)
 
+                if !hint.isEmpty {
+                    Text(hint)
+                        .font(.caption2)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.orange)
+                }
+
                 if !message.isEmpty {
                     Text(message)
                         .font(.caption2)
@@ -43,7 +61,8 @@ struct QRLoginView: View {
                 }
 
                 Button {
-                    Task { await start() }
+                    autoRefreshCount = 0
+                    Task { await start(resetAutoRefresh: true) }
                 } label: {
                     Label("刷新二维码", systemImage: "arrow.clockwise")
                 }
@@ -60,8 +79,12 @@ struct QRLoginView: View {
             .padding(.horizontal, 24)
             .navigationBarHidden(true)
         }
-        .task { await start() }
-        .onDisappear { pollTask?.cancel() }
+        .task { await start(resetAutoRefresh: true) }
+        .onDisappear {
+            generation += 1
+            pollTask?.cancel()
+            pollTask = nil
+        }
     }
 
     @ViewBuilder
@@ -74,6 +97,17 @@ struct QRLoginView: View {
                 .frame(width: 220, height: 220)
                 .padding(12)
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+        } else if networkError && !loading {
+            VStack(spacing: 8) {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.secondary)
+                Text("二维码加载失败")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 220, height: 220)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
         } else {
             ProgressView()
                 .frame(width: 220, height: 220)
@@ -81,57 +115,192 @@ struct QRLoginView: View {
     }
 
     private var statusText: String {
+        if networkError {
+            return "网络异常，请检查网络后点击“刷新二维码”"
+        }
         switch status {
         case 0: return "打开 115 App → 扫一扫"
         case 1: return "已扫码，请在手机上确认"
         case 2: return "登录成功，正在保存…"
-        case 3: return "二维码已过期，请刷新"
+        case 3: return "二维码已过期"
         case 4: return "已取消登录"
         case 5: return "登录失败，请刷新重试"
         default: return "等待扫码…"
         }
     }
 
-    private func start() async {
+    // MARK: - 取码与轮询
+
+    @MainActor
+    private func start(resetAutoRefresh: Bool) async {
+        generation += 1
+        let gen = generation
+        pollTask?.cancel()
+        pollTask = nil
+        if resetAutoRefresh {
+            autoRefreshCount = 0
+        }
         loading = true
         message = ""
+        hint = ""
+        networkError = false
         status = 0
-        pollTask?.cancel()
 
         do {
             UserDefaults.standard.set(false, forKey: "needsReloginHint")
-            token = try await API115.qrToken()
+            let fresh = try await API115.qrToken()
+            guard gen == generation else { return }
+            token = fresh
             status = 0
-            pollTask = Task { await poll() }
+            loading = false
+            pollTask = Task { await runPoll(for: fresh, generation: gen) }
         } catch {
-            message = error.localizedDescription
+            guard gen == generation else { return }
+            loading = false
+            token = nil
+            networkError = true
+            message = Self.friendlyMessage(for: error)
         }
-        loading = false
     }
 
-    private func poll() async {
-        guard let token else { return }
-        while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            if Task.isCancelled { return }
+    private enum PollStop {
+        case success
+        case expired
+        case denied
+        case failed
+        case timeout
+        case network
+        case aborted
+    }
+
+    @MainActor
+    private func runPoll(for initialToken: QRToken, generation gen: Int) async {
+        var current = initialToken
+        while gen == generation && !Task.isCancelled {
+            let stop = await pollOnce(current, generation: gen)
+            if gen != generation || Task.isCancelled { return }
+
+            switch stop {
+            case .aborted, .success, .denied, .failed, .timeout, .network:
+                // 只有服务端明确返回「已过期」才自动换码；取消 / 失败 / 超时 / 网络异常都停在这里，
+                // 保留上面的提示与手动“刷新二维码”按钮。
+                return
+            case .expired:
+                guard autoRefreshCount < maxAutoRefresh else {
+                    message = "二维码已多次过期，已停止自动刷新，请手动点击“刷新二维码”"
+                    return
+                }
+                autoRefreshCount += 1
+                hint = "二维码已过期，正在自动刷新（\(autoRefreshCount)/\(maxAutoRefresh)）…"
+                do {
+                    try await Task.sleep(nanoseconds: 800_000_000)
+                } catch {
+                    return
+                }
+                if gen != generation { return }
+                loading = true
+                do {
+                    let fresh = try await API115.qrToken()
+                    guard gen == generation else { return }
+                    current = fresh
+                    token = fresh
+                    status = 0
+                    message = ""
+                    hint = ""
+                    networkError = false
+                    loading = false
+                } catch {
+                    guard gen == generation else { return }
+                    loading = false
+                    hint = ""
+                    status = 3
+                    networkError = true
+                    message = "自动刷新失败：\(Self.friendlyMessage(for: error))"
+                    return
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func pollOnce(_ token: QRToken, generation gen: Int) async -> PollStop {
+        for _ in 0..<maxPollsPerCode {
+            do {
+                try await Task.sleep(nanoseconds: pollInterval)
+            } catch {
+                return .aborted
+            }
+            if Task.isCancelled || gen != generation { return .aborted }
 
             do {
                 let value = try await API115.qrStatus(token)
+                if Task.isCancelled || gen != generation { return .aborted }
+                networkError = false
                 status = value
 
-                if value == 2 {
-                    let cookie = try await API115.qrLogin(uid: token.uid)
-                    await MainActor.run {
+                switch value {
+                case 2:
+                    do {
+                        let cookie = try await API115.qrLogin(uid: token.uid)
+                        if gen != generation { return .aborted }
+                        message = ""
+                        hint = ""
                         auth.save(cookie: cookie)
+                        return .success
+                    } catch {
+                        if Task.isCancelled || gen != generation { return .aborted }
+                        status = 5
+                        message = "登录失败：\(Self.friendlyMessage(for: error))，请点击“刷新二维码”重试"
+                        return .failed
                     }
-                    return
+                case 3:
+                    return .expired
+                case 4:
+                    message = "已在手机上取消登录，可点击“刷新二维码”重新开始"
+                    return .denied
+                case 5:
+                    message = "登录失败，请点击“刷新二维码”重试"
+                    return .failed
+                default:
+                    continue
                 }
-                if value >= 3 { return }
             } catch {
-                message = error.localizedDescription
-                return
+                if Task.isCancelled || gen != generation { return .aborted }
+                networkError = true
+                message = Self.friendlyMessage(for: error)
+                return .network
             }
         }
+        message = "等待确认超时，请点击“刷新二维码”重新获取"
+        return .timeout
+    }
+
+    private static func friendlyMessage(for error: Error) -> String {
+        if let apiError = error as? API115Error {
+            switch apiError {
+            case .sessionExpired:
+                return "登录已失效，请重新扫码登录"
+            case .http(let code):
+                return "服务器返回 HTTP \(code)，请稍后点击“刷新二维码”重试"
+            default:
+                return apiError.localizedDescription
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+                return "网络未连接，请检查网络后点击“刷新二维码”"
+            case .timedOut:
+                return "网络超时，请检查网络后点击“刷新二维码”"
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return "无法连接 115 服务器，请检查网络后点击“刷新二维码”"
+            case .cancelled:
+                return "请求已取消"
+            default:
+                return "网络异常，请检查网络后点击“刷新二维码”"
+            }
+        }
+        return error.localizedDescription
     }
 
     /// CIContext 创建开销大，静态复用

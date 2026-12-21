@@ -1,6 +1,14 @@
 import SwiftUI
 import UIKit
 import Observation
+import AVFoundation
+import MediaPlayer
+
+/// 纵向拖动调的是亮度还是音量（首次判定后本次拖动不再切换）
+private enum VerticalDragKind {
+    case brightness
+    case volume
+}
 
 /// 播放器状态。
 /// 改用 @Observable（iOS 17+）代替 ObservableObject：SwiftUI 只刷新真正读取了变化字段的子视图；
@@ -99,6 +107,9 @@ struct LocalPlayerView: View {
     let pickcode: String
 
     @Environment(\.dismiss) private var dismiss
+    /// 播放列表桥接（可选）：只有从目录页 `BrowserList` 的 `fullScreenCover` 打开时才注入；
+    /// 没有注入时（预览 / 其它入口）为 nil，播放页照常工作，只是不显示上一集 / 下一集控件。
+    @Environment(PlaybackPlaylistBridge.self) private var playlist: PlaybackPlaylistBridge?
     @State private var session = LocalSession()
 
     @State private var resumed = false
@@ -118,6 +129,18 @@ struct LocalPlayerView: View {
     @State private var tapTask: Task<Void, Never>?
     @State private var boosting = false
     @State private var showTracks = false
+
+    /// 睡眠定时器（关闭 / 15 / 30 / 45 / 60 分钟），入口在「播放选项」面板和顶部倒计时
+    @State private var sleepTimer = SleepTimerController()
+
+    /// 纵向手势（左半屏亮度 / 右半屏音量）本次拖动的状态
+    @State private var verticalKind: VerticalDragKind?
+    @State private var verticalBase: Double?
+
+    /// 续播 seek 的目标位置；播到该位置之前不接受进度回写，避免把续播点冲成 0
+    @State private var resumeSeekTarget: Double?
+    /// 用户本次播放里是否主动往回拖过进度（允许覆盖更靠前的历史位置）
+    @State private var userRewound = false
 
     @AppStorage("local.speed") private var savedSpeed: Double = 1.0
     @AppStorage("player.longPress") private var longPress = "speed2"
@@ -200,12 +223,17 @@ struct LocalPlayerView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .sheet(isPresented: $showTracks) {
-            TrackPickerSheet(session: session)
+            TrackPickerSheet(session: session, sleepTimer: sleepTimer)
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             PlayerOrientation.allowAll()
             speed = savedSpeed
+            // 睡眠定时到点：暂停播放（随后 session.paused 变化会触发一次保存进度）
+            let playerSession = session
+            sleepTimer.onFire = { [weak playerSession] in
+                playerSession?.player?.setPaused(true)
+            }
             scheduleHide()
         }
         .onChange(of: speed) { _, value in
@@ -218,10 +246,36 @@ struct LocalPlayerView: View {
                 resumeIfNeeded()
             }
         }
+        // 暂停时保存进度
+        .onChange(of: session.paused) { _, paused in
+            if paused { savePosition() }
+        }
+        // 播放结束：标记看完并清掉断点；同时把「真的播完了」告诉播放列表（自动下一集只看这个信号，
+        // 不靠播放历史里的 completed 猜测——历史在距离结尾 30 秒时就会被标记看完，会提前切集）
+        .onChange(of: session.ended) { _, ended in
+            guard ended else { return }
+            finishPlayback()
+            _ = playlist?.notifyPlaybackEnded(pickcode: pickcode)
+        }
+        // 切集失败（父视图重新解析直链失败）：当前播放保持不动，这里给出可见提示
+        .onChange(of: playlist?.lastFailure) { _, failure in
+            guard let failure, !failure.isEmpty else { return }
+            showControls = true
+            showHUD(failure)
+            scheduleHide()
+        }
+        // 睡眠定时到点：保存进度并提示
+        .onChange(of: sleepTimer.fireCount) { _, _ in
+            session.player?.setPaused(true)
+            savePosition()
+            showHUD("🌙 睡眠定时已到，已暂停播放")
+        }
         .task { await saveLoop() }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             savePosition()
+            sleepTimer.cancel()
+            sleepTimer.onFire = nil
             pendingSeekTask?.cancel()
             hideTask?.cancel()
             hudTask?.cancel()
@@ -235,9 +289,18 @@ struct LocalPlayerView: View {
         VStack(spacing: 0) {
             PlayerTopBarView(session: session,
                              title: title,
+                             sleepTimer: sleepTimer,
                              onClose: { closePlayer() },
                              onShowTracks: { showTracks = true })
             Spacer(minLength: 0)
+            // 播放列表控件（上一集 / 下一集 / 自动下一集开关）：只在「从目录队列播放」时出现，
+            // 播放历史单条播放（队列为空）不显示。按钮只发出请求，重新解析直链由 BrowserList 负责。
+            if let playlist, playlist.isPlayingFromQueue {
+                PlaylistTransportControls(bridge: playlist,
+                                          onInteraction: { keepControlsVisible() })
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 10)
+            }
             PlayerBottomBarView(session: session,
                                 pendingSeek: pendingSeek,
                                 speed: speed,
@@ -246,7 +309,10 @@ struct LocalPlayerView: View {
                                     speed = value
                                     session.player?.setSpeed(value)
                                 },
-                                onSeekBy: { delta in session.player?.seek(by: delta) },
+                                onSeekBy: { delta in
+                                    if delta < 0 { userRewound = true }
+                                    session.player?.seek(by: delta)
+                                },
                                 onTogglePause: { session.player?.togglePause() },
                                 onToggleOrientation: { PlayerOrientation.toggle() })
         }
@@ -262,6 +328,8 @@ struct LocalPlayerView: View {
         } else {
             scrubbing = false
             session.scrubbing = false
+            // 主动往回拖 = 允许把历史位置改成更靠前的位置
+            if value < session.position - 3 { userRewound = true }
             pendingSeek = value
             session.player?.seek(to: value)
             clearPendingWhenArrived(value)
@@ -306,6 +374,7 @@ struct LocalPlayerView: View {
                 handleDoubleTap(value.location, size)
             })
             .simultaneousGesture(seekGesture(size))
+            .simultaneousGesture(verticalGesture(size))
             .onLongPressGesture(minimumDuration: 0.45, maximumDistance: 30) {
             } onPressingChanged: { pressing in
                 guard longPress != "none" else { return }
@@ -336,6 +405,7 @@ struct LocalPlayerView: View {
             }
             .onEnded { _ in
                 if let target = dragTarget {
+                    if target < session.position - 3 { userRewound = true }
                     session.player?.seek(to: target)
                 }
                 dragBase = nil
@@ -343,6 +413,64 @@ struct LocalPlayerView: View {
                 hudText = nil
                 scheduleHide()
             }
+    }
+
+    /// 纵向拖动：左半屏上下拖 = 屏幕亮度，右半屏上下拖 = 系统音量。
+    ///
+    /// 与其它手势的避让：
+    /// 1. 最小拖动距离 26pt，且纵向位移必须 > 横向位移 × 1.5 且 > 24pt 才接管（横向留给 seekGesture）；
+    /// 2. 控制条显示时，底部 170pt（进度条 / 按钮区）与顶部 96pt（标题栏按钮区）不响应；
+    /// 3. 长按倍速中（boosting）不响应；
+    /// 4. 一次拖动只在开始时按起点判定一次左右半区，中途不切换；
+    /// 5. 亮度 / 音量都不写入任何持久化存储，也不打印到日志。
+    private func verticalGesture(_ size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 26)
+            .onChanged { value in
+                guard !boosting else { return }
+                if showControls {
+                    if value.startLocation.y > size.height - 170 { return }
+                    if value.startLocation.y < 96 { return }
+                }
+                if verticalKind == nil {
+                    let translation = value.translation
+                    guard abs(translation.height) > max(abs(translation.width) * 1.5, 24) else { return }
+                    let kind: VerticalDragKind = value.startLocation.x < size.width / 2 ? .brightness : .volume
+                    verticalKind = kind
+                    hideTask?.cancel()
+                    switch kind {
+                    case .brightness:
+                        verticalBase = Double(currentScreen?.brightness ?? 0.5)
+                    case .volume:
+                        verticalBase = SystemVolumeController.shared.current
+                    }
+                }
+                guard let kind = verticalKind, let base = verticalBase else { return }
+                // 竖直拖满 220pt 覆盖 0%...100%（上拖增大、下拖减小）
+                let delta = Double(-value.translation.height / 220)
+                let updated = min(max(base + delta, 0), 1)
+                switch kind {
+                case .brightness:
+                    currentScreen?.brightness = CGFloat(updated)
+                    hudText = "亮度 \(Int((updated * 100).rounded()))%"
+                case .volume:
+                    SystemVolumeController.shared.set(updated)
+                    hudText = "音量 \(Int((updated * 100).rounded()))%"
+                }
+            }
+            .onEnded { _ in
+                guard verticalKind != nil else { return }
+                verticalKind = nil
+                verticalBase = nil
+                if let text = hudText { showHUD(text) }
+                scheduleHide()
+            }
+    }
+
+    /// 当前活跃窗口所在的屏幕（调亮度用）
+    private var currentScreen: UIScreen? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return scene?.screen
     }
 
     private func scheduleToggle() {
@@ -357,6 +485,7 @@ struct LocalPlayerView: View {
     private func handleDoubleTap(_ point: CGPoint, _ size: CGSize) {
         tapTask?.cancel()
         if point.x < size.width * 0.3 {
+            userRewound = true
             session.player?.seek(by: -Double(doubleTap))
             showHUD("⏪ \(doubleTap) 秒")
         } else if point.x > size.width * 0.7 {
@@ -379,22 +508,54 @@ struct LocalPlayerView: View {
         }
     }
 
+    /// 续播：位置来自 PlaybackHistoryStore（历史记录与旧版 local.pos.<pickcode> 取较大值，已看完返回 0）
     private func resumeIfNeeded() {
-        guard resumeEnabled else { return }
-        let saved = UserDefaults.standard.double(forKey: "local.pos.\(pickcode)")
-        guard saved > 10, session.duration > saved + 20 else { return }
+        let saved = PlaybackHistoryStore.shared.resumePosition(for: pickcode)
+        guard resumeEnabled, saved > 10, session.duration > saved + 20 else { return }
+        resumeSeekTarget = saved
         session.player?.seek(to: saved)
+        showHUD("从 \(PlayerTime.text(saved)) 继续播放")
     }
 
+    /// 保存播放进度：同时写本地播放历史与旧版 `local.pos.<pickcode>`。
+    /// 暂停 / 退出 / 每 5 秒定时 / 播到结尾时调用。
     private func savePosition() {
         guard !pickcode.isEmpty else { return }
         let position = session.position
-        guard position > 15, session.duration > 60 else { return }
-        if position > session.duration - 30 {
-            UserDefaults.standard.removeObject(forKey: "local.pos.\(pickcode)")
-        } else {
-            UserDefaults.standard.set(position, forKey: "local.pos.\(pickcode)")
+        let duration = session.duration
+        guard position.isFinite, duration.isFinite else { return }
+
+        // 续播 seek 还没生效时上报的位置是从 0 起算的，写进去会把续播点冲掉 → 先不写
+        if let target = resumeSeekTarget {
+            if userRewound || position >= target - 3 {
+                resumeSeekTarget = nil
+            } else {
+                return
+            }
         }
+
+        guard position > 15 else { return }
+
+        // 播到距离结尾 30 秒内：标记看完并清掉旧断点，下次从头播
+        if duration > 0, position > duration - 30 {
+            finishPlayback()
+            return
+        }
+
+        PlaybackHistoryStore.shared.record(pickcode: pickcode,
+                                           fileName: title,
+                                           position: position,
+                                           duration: duration,
+                                           allowRewind: userRewound || !resumeEnabled)
+    }
+
+    /// 播放结束：历史标记「已看完」，旧断点清掉
+    private func finishPlayback() {
+        guard !pickcode.isEmpty else { return }
+        PlaybackHistoryStore.shared.markCompleted(pickcode: pickcode,
+                                                  fileName: title,
+                                                  duration: session.duration)
+        resumeSeekTarget = nil
     }
 
     private func saveLoop() async {
@@ -412,6 +573,12 @@ struct LocalPlayerView: View {
         if showControls { scheduleHide() }
     }
 
+    /// 操作播放列表控件时重置自动隐藏计时，避免点到一半控制层消失
+    private func keepControlsVisible() {
+        if !showControls { showControls = true }
+        scheduleHide()
+    }
+
     private func scheduleHide() {
         hideTask?.cancel()
         guard autoHide > 0 else { return }
@@ -425,10 +592,11 @@ struct LocalPlayerView: View {
     }
 }
 
-/// 顶部控制条：只读取网速 / HDR 格式，位置 tick 不会让它重算
+/// 顶部控制条：只读取网速 / HDR 格式 / 睡眠定时，位置 tick 不会让它重算
 private struct PlayerTopBarView: View {
     let session: LocalSession
     let title: String
+    let sleepTimer: SleepTimerController
     let onClose: () -> Void
     let onShowTracks: () -> Void
 
@@ -466,6 +634,17 @@ private struct PlayerTopBarView: View {
                             .padding(.vertical, 2)
                             .background(.white.opacity(0.18), in: Capsule())
                             .overlay(Capsule().stroke(.white.opacity(0.35), lineWidth: 0.5))
+                    }
+                    if sleepTimer.isActive {
+                        HStack(spacing: 2) {
+                            Image(systemName: "moon.zzz.fill")
+                                .font(.system(size: 8, weight: .heavy))
+                            Text(sleepTimer.remainingText)
+                                .font(.system(size: 9, weight: .semibold))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(.white.opacity(0.8))
+                        .accessibilityLabel("睡眠定时剩余 \(sleepTimer.remainingText)")
                     }
                 }
             }
@@ -599,6 +778,7 @@ private struct PlayerBottomBarView: View {
 /// 之前用系统 Menu，字幕轨道多时菜单不可滚动，改为可滚动的 List sheet。
 struct TrackPickerSheet: View {
     let session: LocalSession
+    let sleepTimer: SleepTimerController
     @Environment(\.dismiss) private var dismiss
 
     @State private var detent: PresentationDetent = .large
@@ -663,6 +843,26 @@ struct TrackPickerSheet: View {
                     } label: {
                         Label(PlayerOrientation.isLandscape ? "切换到竖屏" : "切换到横屏",
                               systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                }
+
+                Section {
+                    ForEach(SleepTimerController.Option.allCases) { option in
+                        Button {
+                            sleepTimer.toggle(option)
+                        } label: {
+                            row(option.title,
+                                selected: sleepTimer.option == option,
+                                icon: option.icon)
+                        }
+                    }
+                } header: {
+                    Text("睡眠定时")
+                } footer: {
+                    if sleepTimer.isActive {
+                        Text("还剩 \(sleepTimer.remainingText) 后暂停播放")
+                    } else {
+                        Text("到点后自动暂停播放；退出播放页会取消定时。")
                     }
                 }
             }
@@ -858,5 +1058,64 @@ struct PlayerLoadingView: View {
             pulse = true
             appeared = true
         }
+    }
+}
+
+/// 系统音量控制（右侧上下拖动调音量用）。
+///
+/// `MPVolumeView` 只有在挂进窗口层级之后它的内部 `UISlider` 才存在并能改系统音量，
+/// 所以把它放到屏幕外（-2000, -2000），不参与触摸、几乎透明；不保存、不记录任何数据。
+/// 如果找不到内部 slider（系统实现变化等），`set` 静默失效，不会崩溃。
+@MainActor
+final class SystemVolumeController {
+    static let shared = SystemVolumeController()
+
+    private let volumeView = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 160, height: 40))
+    private var slider: UISlider?
+
+    private init() {
+        volumeView.isUserInteractionEnabled = false
+        volumeView.alpha = 0.01
+    }
+
+    /// 当前系统音量 0...1
+    var current: Double {
+        attachIfNeeded()
+        if let slider { return Double(slider.value) }
+        return Double(AVAudioSession.sharedInstance().outputVolume)
+    }
+
+    /// 设置系统音量 0...1（越界自动裁剪）
+    func set(_ value: Double) {
+        attachIfNeeded()
+        let clamped = Float(min(max(value, 0), 1))
+        slider?.value = clamped
+    }
+
+    private func attachIfNeeded() {
+        if slider != nil, volumeView.window != nil { return }
+        if volumeView.superview == nil, let window = Self.activeWindow() {
+            window.addSubview(volumeView)
+        }
+        volumeView.setNeedsLayout()
+        volumeView.layoutIfNeeded()
+        if slider == nil {
+            slider = Self.firstSlider(in: volumeView)
+        }
+    }
+
+    private static func firstSlider(in view: UIView) -> UISlider? {
+        if let view = view as? UISlider { return view }
+        for subview in view.subviews {
+            if let found = firstSlider(in: subview) { return found }
+        }
+        return nil
+    }
+
+    private static func activeWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        if let window = scene?.windows.first(where: { $0.isKeyWindow }) { return window }
+        return scene?.windows.first
     }
 }

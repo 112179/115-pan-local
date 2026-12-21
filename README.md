@@ -2,21 +2,22 @@
 
 在 iPhone 上扫码登录 115，**直连 115 服务器**浏览网盘、解析直链并播放，不需要任何后端服务器。
 
-> 最新版本：**v1.7.7** —— [下载 Release](https://github.com/112179/115-pan-local/releases/latest)
+> 最新版本：**v1.8.0** —— [下载 Release](https://github.com/112179/115-pan-local/releases/latest)
 
 ## 功能
 
 - **扫码登录**：App 内调用 `qrcodeapi.115.com`，Cookie 存 Keychain
-- **云盘浏览**：目录分页、搜索、筛选、文件管理（重命名 / 移动 / 删除 / 新建文件夹）
+- **云盘浏览**：目录分页、搜索、筛选、文件管理（重命名 / 移动 / 删除 / 新建文件夹）；最近目录短期缓存，名称 / 大小排序（仅已加载项目）
 - **直链播放**：App 内完成 AES-128-CBC + RSA + LZ4 解析，不经过第三方
 - **播放器（v1.6 起换用 AetherEngine）**
   - FFmpeg 解封装 + VideoToolbox 硬解 + AVPlayer 出画，Apple 不支持的编码走 dav1d / libavcodec
   - HDR10 / HDR10+ / HLG / 杜比视界走原生通路
   - SRT / ASS / PGS 字幕自绘（描边、颜色、ASS 定位）
-  - 手势：单击显隐、双击快进/暂停、横向拖动进度、长按倍速
+  - 手势：单击显隐、双击快进/快退、横向拖动进度、长按倍速；纵向左侧调亮度、右侧调音量
+  - 播放历史 / 继续观看、上一集 / 下一集、可选自动连播、睡眠定时
   - 进度条带缓冲区间、拖动跟手不回弹、实时网速、分段加载动画
   - 音轨 / 字幕切换、倍速（0.5×–2×）、断点续播、横竖屏
-- **云下载任务**：列表 / 暂停 / 继续 / 重下 / 删除 / 新建 magnet；选择保存位置时可**新建文件夹**，并会**记住上次选择的保存目录**（v1.7.3）；常用保存目录可**收藏**（v1.7.5），收藏的文件夹可**点进去**选它或它的子文件夹（v1.7.6）
+- **云下载任务**：列表 / 暂停 / 继续 / 重下 / 删除 / 新建 magnet；选择保存位置时可**新建文件夹**，并会**记住上次选择的保存目录**（v1.7.3）；常用保存目录可**收藏**（v1.7.5），收藏的文件夹可**点进去**选它或它的子文件夹（v1.7.6）；提交前查重、显示提交进度与部分失败结果；任务分页刷新更稳，支持筛选和最多 20 条批量操作（v1.8.0）
 
 ## 系统要求
 
@@ -30,7 +31,7 @@ Release 里是**未签名 IPA**，需要自行签名：
 - 或者 AltStore / SideStore / 自签工具
 
 ```bash
-shasum -a 256 Pan115Local-1.7.4-unsigned.ipa
+shasum -a 256 Pan115Local-1.8.0-unsigned.ipa
 ```
 
 ## 构建
@@ -45,7 +46,7 @@ xcodebuild -project Pan115Local.xcodeproj -scheme Pan115Local \
 
 - Runner：`macos-26-intel` + Xcode 26.3（`ci/patch_aether.py` 绕过 Xcode 26 的类型检查超时）
 - 依赖：`AetherEngine 7.68+`、`BigInt`（SPM）
-- 产物：未签名 IPA（约 33 MB）
+- 产物：未签名 IPA（约 12 MB）
 
 ### 用 xtool 交叉编译（Linux，无需 Xcode）
 

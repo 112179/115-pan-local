@@ -12,6 +12,7 @@ struct AddTaskSheet: View {
     @State private var pickerStart: DirRoute?
     @ObservedObject private var favorites = FolderFavorites.shared
     @State private var busy = false
+    @State private var cancelRequested = false
     @State private var message: String?
     @State private var error: String?
 
@@ -28,10 +29,12 @@ struct AddTaskSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .font(.system(.footnote, design: .monospaced))
+                        // 提交期间不让改动输入，避免提交完回填剩余链接时把用户新输入覆盖掉
+                        .disabled(busy)
                 } header: {
                     Text("下载链接")
                 } footer: {
-                    Text("支持 magnet / ed2k / http / 115 分享链接，每行一个。")
+                    Text("支持 magnet / ed2k / http / 115 分享链接，每行一个。提交完成后，没成功的链接会留在输入框里，改完可以再点开始下载重试。")
                 }
 
                 Section("保存到") {
@@ -48,6 +51,8 @@ struct AddTaskSheet: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
+                    // 提交期间锁定保存目录（提交开始时已记下当时的目录）
+                    .disabled(busy)
                 }
 
                 if !favorites.items.isEmpty {
@@ -69,6 +74,7 @@ struct AddTaskSheet: View {
                                         .foregroundStyle(.tertiary)
                                 }
                             }
+                            .disabled(busy)
                         }
                     } header: {
                         Text("收藏的文件夹")
@@ -79,15 +85,21 @@ struct AddTaskSheet: View {
 
                 if let message {
                     Section {
-                        Label(message, systemImage: "checkmark.circle")
-                            .font(.footnote)
-                            .foregroundStyle(.green)
+                        Label {
+                            Text(message).font(.footnote)
+                        } icon: {
+                            Image(systemName: busy ? "arrow.triangle.2.circlepath" : "checkmark.circle")
+                        }
+                        .foregroundStyle(busy ? Color.secondary : Color.green)
                     }
                 }
 
                 if let error {
                     Section {
-                        Text(error).font(.footnote).foregroundStyle(.red)
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -95,7 +107,13 @@ struct AddTaskSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    if busy {
+                        // 提交过程中不直接关闭：先请求停止，没尝试的链接会留在输入框里
+                        Button(cancelRequested ? "正在取消…" : "取消") { cancelRequested = true }
+                            .disabled(cancelRequested)
+                    } else {
+                        Button("关闭") { dismiss() }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if busy {
@@ -105,6 +123,7 @@ struct AddTaskSheet: View {
                     }
                 }
             }
+            .interactiveDismissDisabled(busy)
             .sheet(isPresented: $showPicker, onDismiss: { pickerStart = nil }) {
                 FolderPicker(start: pickerStart) { cid, name in
                     folderID = cid
@@ -116,73 +135,83 @@ struct AddTaskSheet: View {
     }
 
     private func submit() {
+        // busy 期间不再接受第二次提交（按钮已隐藏，这里再兜一道）
+        guard !busy else { return }
+
         let urls = text
             .split(whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == " " })
             .map { String($0).trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
 
         guard !urls.isEmpty else {
+            // 顺手清掉上一轮的成功提示，避免"成功 N 个"和新的红字同时留在界面上
+            message = nil
             error = "先粘贴至少一个链接"
             return
         }
 
+        // 提交开始时就把保存目录和登录会话拍下来：中途点选目录、换账号都不会影响这一批已发出的请求
+        let cid = folderID
+        let api = auth.api
+        let startSession = currentSession()
+
         busy = true
-        message = nil
+        cancelRequested = false
+        message = DownloadSubmissionProgress.checkingDuplicates.text
         error = nil
-        Task {
-            do {
-                // 先取 115 上已有的任务做查重：重复的（含输入里重复的）不再发给 115，只提交没有的
-                let existing = await existingTaskKeys()
-                var seen = Set<String>()
-                var toSend: [String] = []
-                var skipped = 0
-                for url in urls {
-                    let keys = DownloadLinkNormalizer.keys(for: url)
-                    if !keys.isDisjoint(with: existing) || !keys.isDisjoint(with: seen) {
-                        skipped += 1
-                        continue
-                    }
-                    seen.formUnion(keys)
-                    toSend.append(url)
-                }
-                guard !toSend.isEmpty else {
-                    message = "共 \(skipped) 个重复链接，都已存在，未发送给 115"
-                    text = ""
-                    busy = false
-                    return
-                }
-                var last = ""
-                for url in toSend {
-                    last = try await auth.api.addTask(url: url, cid: folderID)
-                }
-                message = skipped > 0 ? "\(last)（跳过 \(skipped) 个重复链接）" : last
-                text = ""
-            } catch {
-                self.error = auth.message(for: error)
-            }
+
+        let runtime = DownloadSubmissionRuntime(
+            session: { self.currentSession() },
+            isCancelled: { self.cancelRequested },
+            onProgress: { progress in
+                self.message = progress.text
+            },
+            fetchTasksPage: { [api] stat, page in try await api.tasks(page: page, stat: stat) },
+            addTask: { url, cid in try await api.addTask(url: url, cid: cid) }
+        )
+
+        Task { @MainActor in
+            // startSession 是点"开始下载"那一刻拍的快照，不会在这个 Task 真正开始执行时被重新拍成新账号
+            let result = await DownloadSubmissionRunner.run(
+                urls: urls,
+                cid: cid,
+                startSession: startSession,
+                runtime: runtime
+            )
+
             busy = false
+            cancelRequested = false
+            // 成功和确认重复的移出输入框；失败和没尝试的原样留下，可以直接再点"开始下载"重试
+            text = result.remainingLinks.joined(separator: "\n")
+
+            let summary = result.displayText()
+            if result.isCleanSuccess {
+                message = summary
+                error = nil
+            } else {
+                message = nil
+                error = summary
+            }
+
+            // 登录失效沿用原来的处理：登出并回到扫码页。
+            // 但只在登录会话还是提交开始时那一个时才登出——旧会话报的 990001 不能把中途新登录的账号登出。
+            if DownloadSubmissionRunner.shouldLogout(after: result.stop, start: startSession, current: currentSession()) {
+                auth.logout()
+            }
         }
     }
 
-    /// 拉取 115 已有任务（进行中 / 已完成 / 失败，最多各 10 页）的查重 key
-    private func existingTaskKeys() async -> Set<String> {
-        var keys = Set<String>()
-        for stat in [12, 11, 9] {
-            var page = 1
-            while page <= 10 {
-                guard let list = try? await auth.api.tasks(page: page, stat: stat) else { break }
-                for task in list {
-                    keys.formUnion(DownloadLinkNormalizer.keys(for: task))
-                }
-                if list.count < 50 { break }
-                page += 1
-            }
+    /// 当前登录会话快照；只用来发现提交中途会话失效 / 切换，不展示也不记录
+    private func currentSession() -> DownloadSubmissionSession {
+        guard auth.isLoggedIn else {
+            return DownloadSubmissionSession(isLoggedIn: false, fingerprint: "none")
         }
-        return keys
+        return DownloadSubmissionSession(isLoggedIn: true, fingerprint: String(auth.cookie.hashValue))
     }
 }
 
-/// 云下载链接查重：magnet / ed2k 取 info hash（统一成小写十六进制，32 位 base32 会解码成 40 位 hex），其它链接按小写 URL
+/// 云下载链接查重：magnet / ed2k 取 info hash（统一成小写十六进制，32 位 base32 会解码成 40 位 hex），
+/// 其它链接按"scheme + host 小写、path/query 原样"的 URL 比较（绝不改动要发给 115 的原文）
 enum DownloadLinkNormalizer {
     static func keys(for link: String) -> Set<String> {
         let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -193,7 +222,26 @@ enum DownloadLinkNormalizer {
         if lower.hasPrefix("ed2k://"), let raw = ed2kHash(trimmed) {
             return Set(hashVariants(raw).map { "hash:" + $0 })
         }
-        return ["url:" + lower]
+        return ["url:" + urlIdentity(trimmed)]
+    }
+
+    /// 普通链接的查重标识：只把 scheme 和 host 统一成小写（这两部分大小写不敏感），
+    /// path / query / fragment 保持原样——它们区分大小写，整条 URL 小写会把不同链接误判成重复。
+    /// 解析不出来的链接原样比较，宁可漏判也不误判。
+    static func urlIdentity(_ link: String) -> String {
+        guard let comps = URLComponents(string: link),
+              let scheme = comps.scheme, !scheme.isEmpty,
+              let host = comps.host, !host.isEmpty else {
+            return link
+        }
+        var normalized = comps
+        normalized.scheme = scheme.lowercased()
+        let loweredHost = host.lowercased()
+        normalized.host = loweredHost
+        guard let rebuilt = normalized.string, !rebuilt.isEmpty, normalized.host == loweredHost else {
+            return link
+        }
+        return rebuilt
     }
 
     static func keys(for task: DirectTask) -> Set<String> {

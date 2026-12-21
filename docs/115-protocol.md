@@ -59,7 +59,7 @@ k_ec    = HQMOgKF43O7OzaN33hKNAHMAAAAAAAAAjtndz1WuYe1G6hIaHPyBAAEAAAAMfvVI
 
 ## 4. 播放
 
-- 直链 → VLC（MobileVLCKit）：`VLCMedia(url:)` + `:http-user-agent`
+- 直链 → AetherEngine：使用同一 UA 解析并播放，支持 FFmpeg / VideoToolbox、字幕与音轨切换
 - 或服务端 302 模式（旧仓库做法）
 
 ## 参考

@@ -1,9 +1,16 @@
 import SwiftUI
 
+private enum SettingsConfirmation {
+    case logout
+    case clearHistory
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var auth: AuthStore
 
     @State private var tests: [(String, Bool)] = []
+    @State private var confirmation: SettingsConfirmation?
+    @State private var historyError: String?
 
     @AppStorage("player.longPress") private var longPress = "speed2"
     @AppStorage("player.doubleTap") private var doubleTap = 10
@@ -12,6 +19,10 @@ struct SettingsView: View {
     @AppStorage("player.resume") private var resumeEnabled = true
     @AppStorage("player.caching") private var caching = 2
     @AppStorage("player.hardware") private var hardware = true
+    /// 自动连播（默认关闭）：只有开启后，当前目录队列播完才会自动切到下一项
+    @AppStorage("player.autoNext") private var autoNext = false
+
+    private var historyStore: PlaybackHistoryStore { .shared }
 
     private var version: String {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1"
@@ -24,7 +35,7 @@ struct SettingsView: View {
             Section("账号") {
                 LabeledContent("状态", value: auth.isLoggedIn ? auth.accountName : "未登录")
                 Button(role: .destructive) {
-                    auth.logout()
+                    confirmation = .logout
                 } label: {
                     Text("退出登录")
                 }
@@ -61,7 +72,15 @@ struct SettingsView: View {
             } header: {
                 Text("播放器")
             } footer: {
-                Text("长按画面按设置临时加速，松手恢复；双击左右两侧快进/快退。")
+                Text("手势：单击画面显示/隐藏控制条；双击左/右半屏快退/快进；横向拖动进度条区域调进度（全屏拖动幅度见上）；长按画面临时加速、松手恢复；纵向拖动左半屏调亮度、右半屏调音量。")
+            }
+
+            Section {
+                Toggle("播完自动下一集", isOn: $autoNext)
+            } header: {
+                Text("播放列表")
+            } footer: {
+                Text("默认关闭。开启后，从当前目录加载的视频播完会自动切到列表里的下一个视频；队列只包含点开播放时已加载的视频，不会跨目录、跨搜索范围或越过列表末尾，播到最后一项即停止。")
             }
 
             Section {
@@ -77,6 +96,20 @@ struct SettingsView: View {
                 Text("播放性能")
             } footer: {
                 Text("缓冲越长越稳但起播稍慢；遇到花屏可关闭硬件解码。")
+            }
+
+            Section {
+                LabeledContent("本机记录", value: "\(historyStore.entries.count) 条")
+                Button(role: .destructive) {
+                    confirmation = .clearHistory
+                } label: {
+                    Label("清空播放历史", systemImage: "trash")
+                }
+                .disabled(historyStore.entries.isEmpty)
+            } header: {
+                Text("播放历史")
+            } footer: {
+                Text("只清除本机保存的播放记录和续播断点（当前账号），不会删除云盘里的任何文件，也不影响其他账号的历史。")
             }
 
             Section {
@@ -104,6 +137,40 @@ struct SettingsView: View {
         .navigationTitle("设置")
         .onAppear {
             if tests.isEmpty { tests = Cipher115.selfTest() }
+            // 设置页显示的历史条数先同步当前账号
+            historyStore.reload()
+        }
+        .confirmationDialog("\(confirmationTitle)",
+                            isPresented: Binding(get: { confirmation != nil },
+                                                 set: { if !$0 { confirmation = nil } }),
+                            titleVisibility: .visible,
+                            presenting: confirmation) { action in
+            switch action {
+            case .logout:
+                Button("退出登录", role: .destructive) { auth.logout() }
+            case .clearHistory:
+                Button("清空", role: .destructive) { historyStore.removeAll() }
+            }
+            Button("取消", role: .cancel) { confirmation = nil }
+        } message: { action in
+            Text(confirmationMessage(for: action))
+        }
+    }
+
+    private var confirmationTitle: String {
+        switch confirmation {
+        case .logout: return "确定要退出登录吗？"
+        case .clearHistory: return "确定要清空播放历史吗？"
+        case .none: return ""
+        }
+    }
+
+    private func confirmationMessage(for action: SettingsConfirmation) -> String {
+        switch action {
+        case .logout:
+            return "退出后会清除本机保存的登录态，需要重新用 115 App 扫码登录。"
+        case .clearHistory:
+            return "会删除当前账号在本机保存的全部播放记录与续播断点，无法恢复；不会删除云盘文件，也不影响其他账号。"
         }
     }
 }
