@@ -30,6 +30,8 @@ struct DirectTask: Identifiable {
     let status: Int
     let size: Int64
     let addTime: Int
+    /// 115 返回的完成时间（可能没有，为 0 表示未知）
+    let finishTime: Int
 }
 
 enum API115Error: LocalizedError {
@@ -322,6 +324,20 @@ struct API115 {
                 ?? 0
             let size = (raw["size"] as? NSNumber)?.int64Value ?? 0
             let addTime = (raw["add_time"] as? NSNumber)?.intValue ?? 0
+            var finishTime = 0
+            for key in ["finish_time", "finishTime", "end_time", "endTime", "done_time", "doneTime",
+                        "complete_time", "completeTime", "completed_at", "completedAt"] {
+                if let n = raw[key] as? NSNumber {
+                    finishTime = n.intValue
+                    break
+                }
+                if let s = raw[key] as? String, let v = Int(s) {
+                    finishTime = v
+                    break
+                }
+            }
+            if finishTime > 100_000_000_000 { finishTime /= 1000 } // 毫秒 → 秒
+            if finishTime < 1_000_000_000 { finishTime = 0 }       // 没有或不合法
             guard !hash.isEmpty || !name.isEmpty else { continue }
             result.append(DirectTask(id: hash.isEmpty ? name : hash,
                                      hash: hash,
@@ -329,7 +345,8 @@ struct API115 {
                                      percent: min(max(percent, 0), 100),
                                      status: status,
                                      size: size,
-                                     addTime: addTime))
+                                     addTime: addTime,
+                                     finishTime: finishTime))
         }
         return result
     }

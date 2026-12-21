@@ -90,26 +90,19 @@ struct AddTaskSheet: View {
                         Text(error).font(.footnote).foregroundStyle(.red)
                     }
                 }
-
-                Section {
-                    Button {
-                        submit()
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if busy { ProgressView().padding(.trailing, 6) }
-                            Text(busy ? "提交中…" : "开始下载").fontWeight(.semibold)
-                            Spacer()
-                        }
-                    }
-                    .disabled(busy)
-                }
             }
             .navigationTitle("新建云下载")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if busy {
+                        ProgressView()
+                    } else {
+                        Button("开始下载") { submit() }
+                    }
                 }
             }
             .sheet(isPresented: $showPicker, onDismiss: { pickerStart = nil }) {
@@ -138,17 +131,119 @@ struct AddTaskSheet: View {
         error = nil
         Task {
             do {
-                var last = ""
+                // 先取 115 上已有的任务做查重：重复的（含输入里重复的）不再发给 115，只提交没有的
+                let existing = await existingTaskKeys()
+                var seen = Set<String>()
+                var toSend: [String] = []
+                var skipped = 0
                 for url in urls {
+                    let keys = DownloadLinkNormalizer.keys(for: url)
+                    if !keys.isDisjoint(with: existing) || !keys.isDisjoint(with: seen) {
+                        skipped += 1
+                        continue
+                    }
+                    seen.formUnion(keys)
+                    toSend.append(url)
+                }
+                guard !toSend.isEmpty else {
+                    message = "共 \(skipped) 个重复链接，都已存在，未发送给 115"
+                    text = ""
+                    busy = false
+                    return
+                }
+                var last = ""
+                for url in toSend {
                     last = try await auth.api.addTask(url: url, cid: folderID)
                 }
-                message = last
+                message = skipped > 0 ? "\(last)（跳过 \(skipped) 个重复链接）" : last
                 text = ""
             } catch {
                 self.error = auth.message(for: error)
             }
             busy = false
         }
+    }
+
+    /// 拉取 115 已有任务（进行中 / 已完成 / 失败，最多各 10 页）的查重 key
+    private func existingTaskKeys() async -> Set<String> {
+        var keys = Set<String>()
+        for stat in [12, 11, 9] {
+            var page = 1
+            while page <= 10 {
+                guard let list = try? await auth.api.tasks(page: page, stat: stat) else { break }
+                for task in list {
+                    keys.formUnion(DownloadLinkNormalizer.keys(for: task))
+                }
+                if list.count < 50 { break }
+                page += 1
+            }
+        }
+        return keys
+    }
+}
+
+/// 云下载链接查重：magnet / ed2k 取 info hash（统一成小写十六进制，32 位 base32 会解码成 40 位 hex），其它链接按小写 URL
+enum DownloadLinkNormalizer {
+    static func keys(for link: String) -> Set<String> {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("magnet:"), let raw = magnetHash(trimmed) {
+            return Set(hashVariants(raw).map { "hash:" + $0 })
+        }
+        if lower.hasPrefix("ed2k://"), let raw = ed2kHash(trimmed) {
+            return Set(hashVariants(raw).map { "hash:" + $0 })
+        }
+        return ["url:" + lower]
+    }
+
+    static func keys(for task: DirectTask) -> Set<String> {
+        let h = task.hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !h.isEmpty else { return [] }
+        return Set(hashVariants(h).map { "hash:" + $0 })
+    }
+
+    private static func magnetHash(_ link: String) -> String? {
+        guard let range = link.range(of: "xt=urn:btih:", options: [.caseInsensitive]) else { return nil }
+        let rest = link[range.upperBound...]
+        let token = rest.prefix { $0 != "&" && $0 != " " && $0 != "\n" }
+        let hash = String(token).trimmingCharacters(in: .whitespacesAndNewlines)
+        return hash.count >= 32 ? hash : nil
+    }
+
+    private static func ed2kHash(_ link: String) -> String? {
+        // ed2k://|file|名字|大小|HASH|/
+        let parts = link.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 5 else { return nil }
+        let hash = parts[4].trimmingCharacters(in: .whitespacesAndNewlines)
+        return hash.isEmpty ? nil : hash
+    }
+
+    private static func hashVariants(_ raw: String) -> Set<String> {
+        let s = raw.lowercased()
+        var out: Set<String> = [s]
+        if s.count == 32, let hex = base32ToHex(s) {
+            out.insert(hex)
+        }
+        return out
+    }
+
+    /// base32（BT info hash 常用 32 位写法）→ 40 位小写十六进制；不是合法 base32 或长度不对返回 nil
+    private static func base32ToHex(_ s: String) -> String? {
+        let alphabet = Array("abcdefghijklmnopqrstuvwxyz234567")
+        var buffer: UInt64 = 0
+        var bits = 0
+        var bytes: [UInt8] = []
+        for ch in s {
+            guard let idx = alphabet.firstIndex(of: ch) else { return nil }
+            buffer = (buffer << 5) | UInt64(idx)
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                bytes.append(UInt8((buffer >> UInt64(bits)) & 0xFF))
+            }
+        }
+        guard bytes.count == 20 else { return nil }
+        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 }
 

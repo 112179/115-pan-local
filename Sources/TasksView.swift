@@ -15,6 +15,7 @@ struct TasksView: View {
     @State private var hasMore = false
     @State private var loadingMore = false
     @State private var visible = false
+    @State private var completedTimes: [String: Double] = [:]
 
     var body: some View {
         List {
@@ -55,7 +56,7 @@ struct TasksView: View {
 
             Section {
                 ForEach(tasks) { task in
-                    TaskRow(task: task)
+                    TaskRow(task: task, completedAt: completionTime(for: task))
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
                             if stat == 11 {
                                 Button {
@@ -174,6 +175,7 @@ struct TasksView: View {
         }
         do {
             let items = try await auth.api.tasks(page: reset ? 1 : page + 1, stat: stat)
+            recordCompletionTimes(for: items)
             if reset {
                 tasks = items
                 page = 1
@@ -197,6 +199,33 @@ struct TasksView: View {
             if Task.isCancelled { break }
             guard UIApplication.shared.applicationState == .active, visible else { continue }
             await load()
+        }
+    }
+
+    private func completionTime(for task: DirectTask) -> TimeInterval? {
+        guard stat == 11 || task.percent >= 100 else { return nil }
+        return completedTimes[task.storeKey]
+    }
+
+    /// 记录已完成任务的完成时间：优先用 115 返回的 finish_time，没有则记首次观察到完成的时间
+    private func recordCompletionTimes(for items: [DirectTask]) {
+        var times = completedTimes.isEmpty ? TaskCompletionStore.all() : completedTimes
+        var dirty = false
+        for task in items where stat == 11 || task.percent >= 100 {
+            let key = task.storeKey
+            if task.finishTime > 0 {
+                if times[key] != Double(task.finishTime) {
+                    times[key] = Double(task.finishTime)
+                    dirty = true
+                }
+            } else if times[key] == nil {
+                times[key] = Date().timeIntervalSince1970
+                dirty = true
+            }
+        }
+        if completedTimes.isEmpty || dirty {
+            completedTimes = times
+            if dirty { TaskCompletionStore.save(times) }
         }
     }
 
@@ -224,6 +253,7 @@ struct TasksView: View {
 
 struct TaskRow: View {
     let task: DirectTask
+    var completedAt: TimeInterval? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -235,9 +265,9 @@ struct TaskRow: View {
                 .tint(task.percent >= 100 ? .green : .blue)
 
             HStack {
-                Text(statusText)
+                Text(statusLine)
                     .font(.caption2)
-                    .foregroundStyle(task.percent >= 100 ? Color.green : Color.secondary)
+                    .foregroundStyle(isCompleted ? Color.green : Color.secondary)
 
                 Spacer()
 
@@ -254,13 +284,67 @@ struct TaskRow: View {
         .padding(.vertical, 3)
     }
 
+    private var isCompleted: Bool {
+        task.percent >= 100 || completedAt != nil
+    }
+
+    private var statusLine: String {
+        if isCompleted {
+            if let completedAt {
+                return "已完成 · \(Self.format(completedAt))"
+            }
+            return "已完成"
+        }
+        return statusText
+    }
+
     private var statusText: String {
-        if task.percent >= 100 { return "已完成" }
         switch task.status {
         case 3: return "下载失败"
         case 2: return "下载中"
         case 1: return "等待中"
         default: return task.percent > 0 ? "下载中" : "等待中"
+        }
+    }
+
+    private static func format(_ ts: TimeInterval) -> String {
+        let date = Date(timeIntervalSince1970: ts)
+        let cal = Calendar.current
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        if cal.isDateInToday(date) {
+            formatter.dateFormat = "HH:mm"
+            return "今天 " + formatter.string(from: date)
+        }
+        if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
+            formatter.dateFormat = "MM-dd HH:mm"
+        } else {
+            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        }
+        return formatter.string(from: date)
+    }
+}
+
+extension DirectTask {
+    /// 本地持久化完成时间用的 key
+    var storeKey: String {
+        hash.isEmpty ? name : hash.lowercased()
+    }
+}
+
+/// 已完成任务的完成时间记录（本地持久化，key -> epoch 秒）
+enum TaskCompletionStore {
+    private static let key = "tasks.completedTimes"
+
+    static func all() -> [String: Double] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let map = try? JSONDecoder().decode([String: Double].self, from: data) else { return [:] }
+        return map
+    }
+
+    static func save(_ map: [String: Double]) {
+        if let data = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(data, forKey: key)
         }
     }
 }

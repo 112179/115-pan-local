@@ -2,7 +2,7 @@
 
 在 iPhone 上扫码登录 115，**直连 115 服务器**浏览网盘、解析直链并播放，不需要任何后端服务器。
 
-> 最新版本：**v1.7.6** —— [下载 Release](https://github.com/112179/115-pan-local/releases/latest)
+> 最新版本：**v1.7.7** —— [下载 Release](https://github.com/112179/115-pan-local/releases/latest)
 
 ## 功能
 
