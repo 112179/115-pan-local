@@ -158,7 +158,7 @@ struct FavoriteFolder: Codable, Identifiable, Equatable {
 }
 
 /// 云下载保存位置的收藏夹（持久化到 UserDefaults）
-final class FolderFavorites: ObservableObject {
+final class FolderFavorites: ObservableObject, @unchecked Sendable {
     static let shared = FolderFavorites()
     private static let storageKey = "addTask.favoriteFolders"
 
