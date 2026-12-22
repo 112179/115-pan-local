@@ -76,14 +76,16 @@ struct PlayerSurfaceView: UIViewControllerRepresentable {
     let session: LocalSession
     let url: URL
     let userAgent: String
-    let caching: Int
+    let promptStart: Bool
+    let vodSegmentSeconds: Double
     let hardware: Bool
 
     func makeUIViewController(context: Context) -> AetherPlayerViewController {
         let controller = AetherPlayerViewController()
         controller.delegate = session
         controller.userAgent = userAgent
-        controller.networkCaching = caching
+        controller.promptStart = promptStart
+        controller.vodSegmentSeconds = vodSegmentSeconds
         controller.hardwareDecode = hardware
         controller.playUrl = url
         session.player = controller
@@ -92,7 +94,8 @@ struct PlayerSurfaceView: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: AetherPlayerViewController, context: Context) {
         session.player = controller
-        controller.networkCaching = caching
+        controller.promptStart = promptStart
+        controller.vodSegmentSeconds = vodSegmentSeconds
         controller.hardwareDecode = hardware
         if controller.loadedURL != url {
             controller.userAgent = userAgent
@@ -148,7 +151,8 @@ struct LocalPlayerView: View {
     @AppStorage("player.dragSpan") private var dragSpan = 180
     @AppStorage("player.autoHide") private var autoHide = 4
     @AppStorage("player.resume") private var resumeEnabled = true
-    @AppStorage("player.caching") private var caching = 2
+    @AppStorage("player.promptStart") private var promptStart = true
+    @AppStorage("player.vodSegment") private var vodSegment = 2.0
     @AppStorage("player.hardware") private var hardware = true
 
     var body: some View {
@@ -159,7 +163,8 @@ struct LocalPlayerView: View {
                 PlayerSurfaceView(session: session,
                         url: url,
                         userAgent: API115.userAgent,
-                        caching: caching,
+                        promptStart: promptStart,
+                        vodSegmentSeconds: vodSegment,
                         hardware: hardware)
                     .ignoresSafeArea()
 
@@ -216,7 +221,7 @@ struct LocalPlayerView: View {
             }
 
                 if showControls {
-                    controls
+                    controls(size: geo.size)
                 }
             }
         }
@@ -285,7 +290,7 @@ struct LocalPlayerView: View {
         }
     }
 
-    private var controls: some View {
+    private func controls(size: CGSize) -> some View {
         VStack(spacing: 0) {
             PlayerTopBarView(session: session,
                              title: title,
@@ -314,7 +319,10 @@ struct LocalPlayerView: View {
                                     session.player?.seek(by: delta)
                                 },
                                 onTogglePause: { session.player?.togglePause() },
-                                onToggleOrientation: { PlayerOrientation.toggle() })
+                                onToggleOrientation: {
+                                    // 按画面实际尺寸判断横竖屏，旋转动画期间界面方向还不一定是目标值
+                                    PlayerOrientation.toggle(currentlyLandscape: size.width > size.height)
+                                })
         }
         .foregroundStyle(.white)
     }
@@ -759,6 +767,9 @@ private struct PlayerBottomBarView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .frame(width: 58, height: 32)
                         .background(.ultraThinMaterial, in: Capsule())
+                        // 视觉仍是 58x32 胶囊，点击区域补到 44pt 高，避免小按钮点不中
+                        .frame(width: 58, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("切换横竖屏")
             }

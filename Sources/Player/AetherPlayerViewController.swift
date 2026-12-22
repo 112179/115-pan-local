@@ -61,7 +61,10 @@ final class AetherPlayerViewController: UIViewController {
 
     var playUrl: URL?
     var userAgent: String?
-    var networkCaching: Int = 2
+    /// 快速起播：缓冲够 1.5 秒且网速跟得上时立即开始，不等 AVPlayer 自己评估链路
+    var promptStart: Bool = true
+    /// 首段切片时长（秒），越短起播 / 拖动响应越快，引擎内部夹到 1...4
+    var vodSegmentSeconds: Double = 2.0
     var hardwareDecode: Bool = true
     private(set) var loadedURL: URL?
 
@@ -201,7 +204,16 @@ final class AetherPlayerViewController: UIViewController {
             // 115 直链要求 UA 与解析时一致
             headers["User-Agent"] = ua
         }
-        let options = LoadOptions(httpHeaders: headers)
+        var options = LoadOptions(httpHeaders: headers)
+        // 引擎默认探针预算 50 MiB / 60 秒，慢速远程源会卡在 find_stream_info（加载页停在「分析音视频流」）
+        options.probesize = 8 * 1024 * 1024
+        options.maxAnalyzeDuration = 5_000_000
+        // 快速起播：缓冲够 1.5 秒且网速跟得上就立即开始，不等 AVPlayer 自己评估链路
+        options.vodStartsPromptly = promptStart
+        // 首段切片越短，起播和拖动等待越短（引擎内部夹到 1...4 秒）
+        options.vodSegmentDuration = min(max(vodSegmentSeconds, 1), 4)
+        // 关闭硬件解码时强制软件解码，用于规避花屏
+        options.preferredDecodePath = hardwareDecode ? .automatic : .software
 
         Task { @MainActor in
             do {
@@ -352,6 +364,16 @@ final class AetherPlayerViewController: UIViewController {
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+    }
+
+    // MARK: - 启动预热
+
+    /// App 启动时预热引擎：提前创建单例并编译杜比视界双层合成的 Metal 管线，
+    /// 让第一次点开视频时不必再等这些一次性开销。可重复调用。
+    @MainActor
+    static func prewarm() async {
+        _ = PlaybackEngine.shared
+        _ = await AetherEngine.prewarmDualLayerDolbyVision()
     }
 }
 

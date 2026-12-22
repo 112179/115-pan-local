@@ -17,7 +17,8 @@ struct SettingsView: View {
     @AppStorage("player.dragSpan") private var dragSpan = 180
     @AppStorage("player.autoHide") private var autoHide = 4
     @AppStorage("player.resume") private var resumeEnabled = true
-    @AppStorage("player.caching") private var caching = 2
+    @AppStorage("player.promptStart") private var promptStart = true
+    @AppStorage("player.vodSegment") private var vodSegment = 2.0
     @AppStorage("player.hardware") private var hardware = true
     /// 自动连播（默认关闭）：只有开启后，当前目录队列播完才会自动切到下一项
     @AppStorage("player.autoNext") private var autoNext = false
@@ -85,17 +86,17 @@ struct SettingsView: View {
 
             Section {
                 Toggle("断点续播", isOn: $resumeEnabled)
-                Picker("缓冲时长", selection: $caching) {
-                    Text("1 秒").tag(1)
-                    Text("2 秒").tag(2)
-                    Text("4 秒").tag(4)
-                    Text("8 秒").tag(8)
+                Toggle("快速起播", isOn: $promptStart)
+                Picker("首段切片", selection: $vodSegment) {
+                    Text("1 秒").tag(1.0)
+                    Text("2 秒").tag(2.0)
+                    Text("4 秒").tag(4.0)
                 }
                 Toggle("硬件解码", isOn: $hardware)
             } header: {
                 Text("播放性能")
             } footer: {
-                Text("缓冲越长越稳但起播稍慢；遇到花屏可关闭硬件解码。")
+                Text("快速起播：缓冲到约 1.5 秒且网速足够时立即开始，不等系统自己评估链路。首段切片越短，起播和拖动响应越快，但请求数更多。关闭硬件解码会强制软件解码，仅在遇到花屏时使用，更耗电。以上设置在下一次打开播放页时生效。")
             }
 
             Section {
