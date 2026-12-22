@@ -43,14 +43,22 @@ enum PlayerOrientation {
     /// - Parameter currentlyLandscape: 调用方画面的实际横屏状态（播放页传 `size.width > size.height`）；
     ///   不传时回退到场景当前的界面方向。
     static func toggle(currentlyLandscape: Bool? = nil) {
-        guard let scene = currentScene() else { return }
+        guard let scene = currentScene() else {
+            DebugLog.shared.recordOrientation("toggle", "no scene → ignored")
+            return
+        }
         // 旋转动画期间连点会让目标方向错乱，0.45 秒内只认第一次
         let now = Date()
-        guard now.timeIntervalSince(lastToggleAt) > 0.45 else { return }
+        guard now.timeIntervalSince(lastToggleAt) > 0.45 else {
+            let gap = Int(now.timeIntervalSince(lastToggleAt) * 1000)
+            DebugLog.shared.recordOrientation("toggle", "debounced (last \(gap)ms ago) → ignored")
+            return
+        }
         lastToggleAt = now
 
         let landscape = currentlyLandscape ?? interfaceOrientation(of: scene).isLandscape
         let target: UIInterfaceOrientationMask = landscape ? .portrait : .landscapeRight
+        DebugLog.shared.recordOrientation("toggle", "currentlyLandscape=\(landscape) → target=\(maskName(target))")
         apply(target, force: true)
     }
 
@@ -73,7 +81,22 @@ enum PlayerOrientation {
         return interfaceOrientation(of: scene).isLandscape
     }
 
+    /// 调试用：把方向 mask 写成可读名字（portrait / landscapeRight / allButUpsideDown …）
+    private static func maskName(_ mask: UIInterfaceOrientationMask) -> String {
+        switch mask {
+        case .portrait: return "portrait"
+        case .portraitUpsideDown: return "portraitUpsideDown"
+        case .landscapeLeft: return "landscapeLeft"
+        case .landscapeRight: return "landscapeRight"
+        case .landscape: return "landscape"
+        case .allButUpsideDown: return "allButUpsideDown"
+        case .all: return "all"
+        default: return "mask(\(mask.rawValue))"
+        }
+    }
+
     static func apply(_ mask: UIInterfaceOrientationMask, force: Bool) {
+        DebugLog.shared.recordOrientation("apply", "target=\(maskName(mask)) force=\(force)")
         AppDelegate.orientationLock = mask
         // 新请求作废之前挂起的重试（例如退出播放页强转竖屏后，旧的横屏重试不能再把页面转回去）
         generation += 1
@@ -82,7 +105,10 @@ enum PlayerOrientation {
         retryTask?.cancel()
         retryTask = nil
 
-        guard let scene = currentScene() else { return }
+        guard let scene = currentScene() else {
+            DebugLog.shared.recordOrientation("apply", "target=\(maskName(mask)) force=\(force) no scene → aborted")
+            return
+        }
 
         // 先让整条 VC 链重新查询 supportedInterfaceOrientations
         refreshControllers(in: scene)
@@ -102,20 +128,33 @@ enum PlayerOrientation {
     private static func requestOrientation(_ mask: UIInterfaceOrientationMask,
                                            token: Int,
                                            attempt: Int) {
-        guard let scene = currentScene() else { return }
+        DebugLog.shared.recordOrientation("request", "target=\(maskName(mask)) attempt=\(attempt) token=\(token)")
+        guard let scene = currentScene() else {
+            DebugLog.shared.recordOrientation("request", "target=\(maskName(mask)) attempt=\(attempt) no scene → skipped")
+            return
+        }
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
             guard error != nil else { return }
-            print("orientation update failed, retrying: \(error)")
+            let message = String(describing: error)
+            print("orientation update failed, retrying: \(message)")
             // 回调可能不在主线程，回到主线程再判断
             Task { @MainActor in
+                DebugLog.shared.recordOrientation("error", "target=\(maskName(mask)) attempt=\(attempt) \(message.prefix(120))")
                 retryOrientation(mask, token: token, attempt: attempt)
             }
         }
         // 回调不一定触发（方向变更被系统吞掉时），0.5 秒后按实际方向核对一次
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard token == generation else { return }
-            guard !isSatisfied(mask) else { return }
+            guard token == generation else {
+                DebugLog.shared.recordOrientation("check", "target=\(maskName(mask)) attempt=\(attempt) stale (generation changed) → ignored")
+                return
+            }
+            guard !isSatisfied(mask) else {
+                DebugLog.shared.recordOrientation("check", "target=\(maskName(mask)) attempt=\(attempt) satisfied")
+                return
+            }
+            DebugLog.shared.recordOrientation("check", "target=\(maskName(mask)) attempt=\(attempt) not satisfied → retry")
             retryOrientation(mask, token: token, attempt: attempt)
         }
     }
@@ -123,10 +162,20 @@ enum PlayerOrientation {
     private static func retryOrientation(_ mask: UIInterfaceOrientationMask,
                                          token: Int,
                                          attempt: Int) {
-        guard token == generation else { return }
-        guard retriedAttempt != attempt else { return }
+        guard token == generation else {
+            DebugLog.shared.recordOrientation("retry", "target=\(maskName(mask)) attempt=\(attempt) stale token → ignored")
+            return
+        }
+        guard retriedAttempt != attempt else {
+            DebugLog.shared.recordOrientation("retry", "target=\(maskName(mask)) attempt=\(attempt) already retried → ignored")
+            return
+        }
         retriedAttempt = attempt
-        guard attempt < 2 else { return }
+        guard attempt < 2 else {
+            DebugLog.shared.recordOrientation("retry", "target=\(maskName(mask)) attempt=\(attempt) giving up (max 2 retries)")
+            return
+        }
+        DebugLog.shared.recordOrientation("retry", "target=\(maskName(mask)) scheduling attempt=\(attempt + 1) in 250ms")
 
         // 重试前再刷一次控制器，方向锁保持目标 mask 不变
         AppDelegate.orientationLock = mask

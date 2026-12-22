@@ -231,6 +231,10 @@ struct TasksView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("任务")
         .refreshable { await manualRefresh() }
+        // 调试服务（MCP trigger_refresh）要求立即刷新任务列表
+        .onReceive(NotificationCenter.default.publisher(for: .debugRefreshTasks)) { _ in
+            Task { await manualRefresh() }
+        }
         .safeAreaInset(edge: .bottom) {
             if selectionMode { batchBar }
         }
@@ -992,12 +996,22 @@ struct TaskRow: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
+
+            Text(addTimeLine)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .padding(.vertical, 3)
     }
 
     private var isCompleted: Bool {
         task.percent >= 100 || completion != nil
+    }
+
+    /// 添加时间来自 115 的 add_time（解析失败为 0）。格式规则与完成时间一致。
+    private var addTimeLine: String {
+        guard task.addTime > 0 else { return "添加时间未知" }
+        return "添加于 " + Self.format(Date(timeIntervalSince1970: TimeInterval(task.addTime)))
     }
 
     private var statusLine: String {

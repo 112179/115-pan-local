@@ -119,10 +119,44 @@ struct API115 {
             req.httpBody = Data(body)
         }
 
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let startedAt = Date()
+        let data: Data
+        let response: URLResponse
+        do {
+            let result = try await URLSession.shared.data(for: req)
+            data = result.0
+            response = result.1
+        } catch {
+            // 调试记录：只记脱敏后的 host/path/query 与错误描述（不含 cookie / header / body）
+            let durationMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+            let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
+            DebugLog.shared.recordAPI(method: method,
+                                      url: url,
+                                      status: 0,
+                                      bytes: 0,
+                                      durationMs: durationMs,
+                                      outcome: cancelled ? "cancelled" : "error",
+                                      error: error.localizedDescription)
+            throw error
+        }
+        let durationMs = Int(Date().timeIntervalSince(startedAt) * 1000)
         guard let http = response as? HTTPURLResponse else {
+            DebugLog.shared.recordAPI(method: method,
+                                      url: url,
+                                      status: 0,
+                                      bytes: data.count,
+                                      durationMs: durationMs,
+                                      outcome: "error",
+                                      error: "没有收到服务器响应")
             throw API115Error.data("没有收到服务器响应")
         }
+        DebugLog.shared.recordAPI(method: method,
+                                  url: url,
+                                  status: http.statusCode,
+                                  bytes: data.count,
+                                  durationMs: durationMs,
+                                  outcome: http.statusCode == 200 ? "ok" : "http",
+                                  error: nil)
         return (data, http)
     }
 
@@ -308,6 +342,8 @@ struct API115 {
         if list.isEmpty, let nested = obj["data"] as? [String: Any] {
             list = (nested["tasks"] as? [[String: Any]]) ?? []
         }
+        // 调试记录：保留这一页的原始字段名和值（敏感字段已打码），便于核对 add_time / finish_time
+        DebugLog.shared.recordTasks(stat: stat, page: page, raw: list)
 
         var result: [DirectTask] = []
         for raw in list {
@@ -323,7 +359,7 @@ struct API115 {
                 ?? (raw["status"] as? String).flatMap(Int.init)
                 ?? 0
             let size = (raw["size"] as? NSNumber)?.int64Value ?? 0
-            let addTime = (raw["add_time"] as? NSNumber)?.intValue ?? 0
+            let addTime = Self.parseTimestamp(raw, keys: Self.addTimeKeys)
             var finishTime = 0
             for key in ["finish_time", "finishTime", "end_time", "endTime", "done_time", "doneTime",
                         "complete_time", "completeTime", "completed_at", "completedAt"] {
@@ -349,6 +385,46 @@ struct API115 {
                                      finishTime: finishTime))
         }
         return result
+    }
+
+    /// 添加时间的候选字段名（按顺序尝试，第一个能解析出合法时间戳的生效）
+    private static let addTimeKeys = ["add_time", "addTime", "create_time", "createTime", "created_at", "createdAt"]
+
+    /// 稳健解析时间戳字段为 epoch 秒；解析不出 / 不合法一律返回 0（表示未知）。
+    ///
+    /// 兼容情况：
+    /// - 值是 `NSNumber`（JSON 数字）或数字字符串（如 `"1700000000"`、`"1700000000000"`，可含空白）；
+    ///   字符串先按 `Int` 解析，失败再按 `Double` 解析（兼容 `"1700000000.0"` 这类形式）。
+    /// - 毫秒（`> 100_000_000_000`）折算成秒。
+    /// - 折算后仍 `< 1_000_000_000` 视为未知（0），继续尝试下一个字段名。
+    /// - 明显不合理的未来值（超过「当前时间 + 1 天」）直接丢弃为 0，避免列表显示错乱日期；
+    ///   这里选择丢弃而不是原样保留，保证界面上不会出现几十年后的“添加于”。
+    private static func parseTimestamp(_ raw: [String: Any], keys: [String]) -> Int {
+        let maxReasonable = Int(Date().timeIntervalSince1970) + 86_400 // 当前时间 + 1 天
+        for key in keys {
+            guard let field = raw[key] else { continue }
+            var value = 0
+            if let number = field as? NSNumber {
+                value = number.intValue
+            } else if let text = field as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                if let intValue = Int(trimmed) {
+                    value = intValue
+                } else if let doubleValue = Double(trimmed), doubleValue.isFinite, doubleValue < 9_007_199_254_740_992 {
+                    value = Int(doubleValue)
+                } else {
+                    continue
+                }
+            } else {
+                continue
+            }
+            if value > 100_000_000_000 { value /= 1000 } // 毫秒 → 秒
+            if value < 1_000_000_000 { continue }        // 空值或不合法，继续试下一个字段名
+            if value > maxReasonable { return 0 }        // 明显不合理的未来值：视为未知
+            return value
+        }
+        return 0
     }
 
     func taskAction(hash: String, action: String) async throws {

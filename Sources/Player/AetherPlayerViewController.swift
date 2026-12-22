@@ -76,6 +76,8 @@ final class AetherPlayerViewController: UIViewController {
     private var readySent = false
     private var endedSent = false
     private var selectedSubID: Int?
+    /// 调试诊断用的会话 id：每次 load() 换新，DebugLog 用它把起播阶段 / 状态 / 错误归到同一次加载
+    private var debugSessionID = UUID().uuidString
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -128,6 +130,7 @@ final class AetherPlayerViewController: UIViewController {
 
     /// 关闭播放页：真正停机、释放解码器和音频会话，避免退出后继续出声
     func stopPlayback() {
+        DebugLog.shared.endPlayerSession(id: debugSessionID, reason: "stopPlayback")
         guard let engine, engine.state != .idle else { return }
         engine.stop(finalTeardown: true)
         loadedURL = nil
@@ -145,6 +148,8 @@ final class AetherPlayerViewController: UIViewController {
             .receive(on: RunLoop.main)
             .sink { [weak self] state in
                 guard let self else { return }
+                // 调试记录：状态变化（DebugLog 内部按 session 去重，连续相同状态只记一次）
+                DebugLog.shared.recordPlayerState(id: self.debugSessionID, state: Self.debugStateName(state))
                 switch state {
                 case .playing, .paused:
                     if !self.readySent {
@@ -163,6 +168,18 @@ final class AetherPlayerViewController: UIViewController {
                     break
                 }
                 self.report()
+            }
+            .store(in: &bag)
+
+        // 调试记录：起播阶段推进（checkpoint / stage / fraction，带相对 session 开始时间的耗时）
+        engine.$startupProgress
+            .receive(on: RunLoop.main)
+            .sink { [weak self] progress in
+                guard let self, let progress else { return }
+                DebugLog.shared.recordPlayerStage(id: self.debugSessionID,
+                                                  checkpoint: progress.checkpoint.rawValue,
+                                                  stage: progress.stage.rawValue,
+                                                  fraction: progress.fraction)
             }
             .store(in: &bag)
 
@@ -198,6 +215,8 @@ final class AetherPlayerViewController: UIViewController {
         loadedURL = url
         readySent = false
         endedSent = false
+        debugSessionID = UUID().uuidString
+        let sessionID = debugSessionID
 
         var headers: [String: String] = [:]
         if let ua = userAgent, !ua.isEmpty {
@@ -215,14 +234,43 @@ final class AetherPlayerViewController: UIViewController {
         // 关闭硬件解码时强制软件解码，用于规避花屏
         options.preferredDecodePath = hardwareDecode ? .automatic : .software
 
+        // 调试记录：这次 load 的起播选项与源 host（不记录完整直链）
+        // 注意 probesize / maxAnalyzeDuration / vodSegmentDuration 在 LoadOptions 里是可选的
+        DebugLog.shared.beginPlayerSession(id: sessionID,
+                                           host: url.host ?? "",
+                                           options: [
+                                            "probesize": String(options.probesize ?? 0),
+                                            "maxAnalyzeDuration": String(options.maxAnalyzeDuration ?? 0),
+                                            "vodStartsPromptly": String(options.vodStartsPromptly),
+                                            "vodSegmentDuration": String(options.vodSegmentDuration ?? 0),
+                                            "preferredDecodePath": String(describing: options.preferredDecodePath),
+                                           ])
+
         Task { @MainActor in
             do {
                 try await engine.load(url: url, options: options)
+                DebugLog.shared.recordPlayerState(id: sessionID, state: "loadReturned")
             } catch is CancellationError {
                 // 被新的 load 顶掉，不是错误
+                DebugLog.shared.recordPlayerState(id: sessionID, state: "loadCancelled")
             } catch {
+                DebugLog.shared.recordPlayerError(id: sessionID, message: error.localizedDescription)
                 self.delegate?.playback(self, failed: "播放失败：\(error.localizedDescription)")
             }
+        }
+    }
+
+    /// 调试用：把引擎状态映射成简短可读字符串（未知状态退回 String(describing:)）
+    private static func debugStateName(_ state: PlaybackState) -> String {
+        switch state {
+        case .idle: return "idle"
+        case .loading: return "loading"
+        case .playing: return "playing"
+        case .paused: return "paused"
+        case .seeking: return "seeking"
+        case .ended: return "ended"
+        case .error: return "error"
+        default: return String(describing: state)
         }
     }
 
