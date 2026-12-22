@@ -164,266 +164,481 @@ struct BrowserList: View {
     private let pageSize = 500
 
     var body: some View {
+        presentationChain
+    }
+
+    // MARK: - body 拆分（降低单表达式的类型检查负担）
+
+    // 说明：macOS 的 Xcode 26.3 报 “compiler unable to type-check expression in reasonable time”，
+    // 原因是 body 单个表达式里同时堆叠了 List + 条件 Section（每个带 header/footer）+ 三个
+    // toolbar item + searchable/searchScopes + 多个 onChange + background/overlay +
+    // 六个 presentation 修饰符（fullScreenCover / sheet / alert / confirmationDialog）。
+    // 下面把同一批修饰符按顺序拆进若干小的计算属性 / 子视图：结构、修饰符顺序、
+    // 状态读写与闭包内容均保持原样，只是把一个大表达式切成多个小表达式。
+
+    // 播放历史 / 失败提示宿主、全屏播放页、动作面板、重命名、新建文件夹、删除、移动文件夹
+    private var presentationChain: some View {
+        deletePresentedList
+            .sheet(isPresented: movePresented) {
+                FolderPicker { cid, _ in
+                    commitMove(to: cid)
+                }
+                .environmentObject(auth)
+            }
+    }
+
+    // MARK: 列表内容
+
+    private var listContent: some View {
         List {
-            if let error {
-                Section {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-            }
-
-            if showsContinueWatching {
-                continueWatchingSection
-            }
-
-            if isLoading && listing.items.isEmpty && !searchActive {
-                Section {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                        Spacer()
-                    }
-                    .padding(.vertical, 24)
-                }
-            }
-
-            if searchActive {
-                Section {
-                    ForEach(visibleItems) { item in
-                        row(for: item)
-                    }
-                    if searchListing.hasMore {
-                        Button {
-                            Task { await searchMore() }
-                        } label: {
-                            HStack {
-                                Spacer()
-                                if searchingMore { ProgressView() } else { Text("加载更多") }
-                                Spacer()
-                            }
-                        }
-                        .disabled(searchingMore || searchLoadingGeneration != nil)
-                    }
-                } header: {
-                    Text(DirectoryListNotice.searchHeader(mode: sortMode,
-                                                          shown: visibleItems.count,
-                                                          total: searchListing.total))
-                } footer: {
-                    if searchListing.hasLoadedOnce && !visibleItems.isEmpty {
-                        Text(searchSummaryText)
-                    }
-                }
-            } else {
-                Section {
-                    ForEach(visibleItems) { item in
-                        row(for: item)
-                    }
-                    if listing.hasMore {
-                        Button {
-                            Task { await loadMore() }
-                        } label: {
-                            HStack {
-                                Spacer()
-                                if loadingMore { ProgressView() } else { Text("加载更多") }
-                                Spacer()
-                            }
-                        }
-                        .disabled(loadingMore || isLoading)
-                    }
-                } header: {
-                    if listing.hasLoadedOnce && !listing.items.isEmpty {
-                        Text(visibleItems.isEmpty ? "当前筛选下没有已加载的项目" : "显示 \(visibleItems.count) 项")
-                    }
-                } footer: {
-                    if listing.hasLoadedOnce {
-                        Text(listingSummaryText)
-                    }
-                }
-            }
+            errorSection
+            continueWatchingSlot
+            loadingSection
+            itemsSection
         }
         .listStyle(.plain)
-        .navigationTitle(name)
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "搜索当前目录")
-        .searchScopes($searchScope) {
-            Text("当前目录").tag(0)
-            Text("全盘").tag(1)
-        }
-        .onSubmit(of: .search) {
-            Task { await doSearch() }
-        }
-        .onChange(of: query) { _, value in
-            if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                // 清空搜索：丢弃结果，同时用新的状态让在途搜索响应的 generation 失效
-                searchActive = false
-                searchListing = DirectoryListingState()
-                searchLoadingGeneration = nil
-                searchingMore = false
+    }
+
+    @ViewBuilder
+    private var errorSection: some View {
+        if let error {
+            Section {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
             }
         }
-        .onChange(of: searchScope) { _, _ in
-            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    }
+
+    @ViewBuilder
+    private var continueWatchingSlot: some View {
+        if showsContinueWatching {
+            continueWatchingSection
+        }
+    }
+
+    @ViewBuilder
+    private var loadingSection: some View {
+        if isLoading && listing.items.isEmpty && !searchActive {
+            Section {
+                HStack {
+                    Spacer()
+                    ProgressView()
+                    Spacer()
+                }
+                .padding(.vertical, 24)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var itemsSection: some View {
+        if searchActive {
+            searchResultSection
+        } else {
+            directorySection
+        }
+    }
+
+    // MARK: 搜索结果 Section
+
+    private var searchResultSection: some View {
+        Section {
+            searchResultRows
+        } header: {
+            Text(DirectoryListNotice.searchHeader(mode: sortMode,
+                                                  shown: visibleItems.count,
+                                                  total: searchListing.total))
+        } footer: {
+            searchResultFooter
+        }
+    }
+
+    @ViewBuilder
+    private var searchResultRows: some View {
+        ForEach(visibleItems) { item in
+            row(for: item)
+        }
+        if searchListing.hasMore {
+            loadMoreButton(loading: searchingMore,
+                           disabled: searchingMore || searchLoadingGeneration != nil) {
+                Task { await searchMore() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var searchResultFooter: some View {
+        if searchListing.hasLoadedOnce && !visibleItems.isEmpty {
+            Text(searchSummaryText)
+        }
+    }
+
+    // MARK: 目录 Section
+
+    private var directorySection: some View {
+        Section {
+            directoryRows
+        } header: {
+            directoryHeader
+        } footer: {
+            directoryFooter
+        }
+    }
+
+    @ViewBuilder
+    private var directoryRows: some View {
+        ForEach(visibleItems) { item in
+            row(for: item)
+        }
+        if listing.hasMore {
+            loadMoreButton(loading: loadingMore,
+                           disabled: loadingMore || isLoading) {
+                Task { await loadMore() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var directoryHeader: some View {
+        if listing.hasLoadedOnce && !listing.items.isEmpty {
+            Text(visibleItems.isEmpty ? "当前筛选下没有已加载的项目" : "显示 \(visibleItems.count) 项")
+        }
+    }
+
+    @ViewBuilder
+    private var directoryFooter: some View {
+        if listing.hasLoadedOnce {
+            Text(listingSummaryText)
+        }
+    }
+
+    /// 列表底部「加载更多」按钮：`loading` 只控制转圈（与原来一致），`disabled` 控制是否禁用
+    private func loadMoreButton(loading: Bool, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Spacer()
+                if loading { ProgressView() } else { Text("加载更多") }
+                Spacer()
+            }
+        }
+        .disabled(disabled)
+    }
+
+    // MARK: 标题 / 搜索
+
+    private var titledList: some View {
+        listContent
+            .navigationTitle(name)
+            .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var searchableList: some View {
+        titledList
+            .searchable(text: $query, prompt: "搜索当前目录")
+            .searchScopes($searchScope) {
+                Text("当前目录").tag(0)
+                Text("全盘").tag(1)
+            }
+    }
+
+    private var submittedSearchList: some View {
+        searchableList
+            .onSubmit(of: .search) {
                 Task { await doSearch() }
             }
+    }
+
+    // MARK: 输入 / 作用域 / 账号变化
+
+    private var queryObservedList: some View {
+        submittedSearchList
+            .onChange(of: query) { _, value in
+                handleQueryChange(value)
+            }
+            .onChange(of: searchScope) { _, _ in
+                handleSearchScopeChange()
+            }
+    }
+
+    private func handleQueryChange(_ value: String) {
+        if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // 清空搜索：丢弃结果，同时用新的状态让在途搜索响应的 generation 失效
+            searchActive = false
+            searchListing = DirectoryListingState()
+            searchLoadingGeneration = nil
+            searchingMore = false
         }
-        .onChange(of: accountKey) { _, newAccount in
-            resetForAccountChange(newAccount)
+    }
+
+    private func handleSearchScopeChange() {
+        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Task { await doSearch() }
         }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        newFolderName = ""
-                        showNewFolder = true
-                    } label: {
-                        Label("新建文件夹", systemImage: "folder.badge.plus")
-                    }
-                    Button {
-                        // 工具栏刷新：绕过缓存，直接向服务端取第一页
-                        Task { await load(reset: true, bypassCache: true) }
-                    } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                    }
+    }
+
+    private var accountObservedList: some View {
+        queryObservedList
+            .onChange(of: accountKey) { _, newAccount in
+                resetForAccountChange(newAccount)
+            }
+    }
+
+    // MARK: 工具栏
+
+    private var toolbarList: some View {
+        accountObservedList
+            .toolbar {
+                newFolderToolbarItem
+                sortToolbarItem
+                filterToolbarItem
+            }
+    }
+
+    private var newFolderToolbarItem: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Button {
+                    newFolderName = ""
+                    showNewFolder = true
                 } label: {
-                    Image(systemName: "plus.circle")
+                    Label("新建文件夹", systemImage: "folder.badge.plus")
                 }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Picker("排序（仅已加载项目）", selection: $sortMode) {
-                        ForEach(FileSortMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
-                    }
+                Button {
+                    // 工具栏刷新：绕过缓存，直接向服务端取第一页
+                    Task { await load(reset: true, bypassCache: true) }
                 } label: {
-                    Image(systemName: "arrow.up.arrow.down.circle")
+                    Label("刷新", systemImage: "arrow.clockwise")
                 }
+            } label: {
+                Image(systemName: "plus.circle")
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Picker("筛选", selection: $filter) {
-                        ForEach(FileFilter.allCases, id: \.self) { item in
-                            Text(item.label).tag(item)
-                        }
+        }
+    }
+
+    private var sortToolbarItem: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Picker("排序（仅已加载项目）", selection: $sortMode) {
+                    ForEach(FileSortMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
                     }
-                } label: {
-                    Image(systemName: "line.3.horizontal.decrease.circle")
                 }
+            } label: {
+                Image(systemName: "arrow.up.arrow.down.circle")
             }
         }
-        .refreshable {
-            // 下拉刷新一律绕过内存缓存
-            if searchActive {
-                await doSearch()
-            } else {
-                await load(reset: true, bypassCache: true)
-            }
-        }
-        .task(id: reloadToken) {
-            await reloadForCurrentContext()
-        }
-        // 播放列表切集请求（上一集 / 下一集 / 自动下一集）：由这里重新解析直链并替换播放目标。
-        // 请求只可能来自播放页里的控件（手动）或 LocalPlayerView 在 `session.ended` 时调用
-        // `notifyPlaybackEnded(pickcode:)`（自动下一集）；不再根据播放历史里的 completed 猜测。
-        .onChange(of: playlistBridge.pendingRequest) { _, request in
-            if let request { handlePlaylistRequest(request) }
-        }
-        // 打开新的播放目标时：不是从播放列表切集进来的（例如播放历史里点一条）就清空队列
-        .onChange(of: target?.pickcode) { _, newPickcode in
-            guard let newPickcode else { return }
-            if playlistBridge.currentPickcode != newPickcode {
-                playlistBridge.load(queue: .empty, startingAt: newPickcode)
-            }
-        }
-        // 切换账号：清空播放列表状态并重新同步「自动下一集」开关
-        .onChange(of: accountKey) { _, _ in
-            playlistBridge.reset()
-            playlistBridge.refreshAutoAdvance()
-        }
-        .onAppear {
-            // 每次回到云盘页面都同步当前账号的播放历史（仅读本地 UserDefaults）
-            if cid == "0" { historyStore.reload() }
-        }
-        .background {
-            // 用一个始终存在的隐藏宿主承载播放历史 sheet 与失败提示，
-            // 避免和本视图已有的动作面板 / 移动文件夹 sheet 抢同一个 presentation 通道。
-            Color.clear
-                .sheet(isPresented: $showHistory, onDismiss: {
-                    playPendingHistory()
-                }) {
-                    historySheet()
-                }
-                .alert(playbackErrorTitle, isPresented: Binding(get: { playbackError != nil },
-                                                                set: { if !$0 { playbackError = nil } })) {
-                    Button("好", role: .cancel) { playbackError = nil }
-                } message: {
-                    Text(playbackError ?? "")
-                }
-        }
-        .overlay {
-            if resolving {
-                ZStack {
-                    Color.black.opacity(0.25).ignoresSafeArea()
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text(resolvingName)
-                            .font(.caption2)
-                            .lineLimit(1)
-                            .frame(maxWidth: 220)
+    }
+
+    private var filterToolbarItem: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Picker("筛选", selection: $filter) {
+                    ForEach(FileFilter.allCases, id: \.self) { item in
+                        Text(item.label).tag(item)
                     }
-                    .padding(20)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
                 }
+            } label: {
+                Image(systemName: "line.3.horizontal.decrease.circle")
             }
         }
-        .fullScreenCover(item: $target, onDismiss: {
-            // 播放页真正关闭（不是切集）时清空队列
-            if target == nil {
+    }
+
+    // MARK: 下拉刷新 / 初次加载
+
+    private var refreshableList: some View {
+        toolbarList
+            .refreshable {
+                await refreshList()
+            }
+            .task(id: reloadToken) {
+                await reloadForCurrentContext()
+            }
+    }
+
+    private func refreshList() async {
+        // 下拉刷新一律绕过内存缓存
+        if searchActive {
+            await doSearch()
+        } else {
+            await load(reset: true, bypassCache: true)
+        }
+    }
+
+    // MARK: 播放列表 / 播放历史观察
+
+    private var playlistObservedList: some View {
+        refreshableList
+            // 播放列表切集请求（上一集 / 下一集 / 自动下一集）：由这里重新解析直链并替换播放目标。
+            // 请求只可能来自播放页里的控件（手动）或 LocalPlayerView 在 `session.ended` 时调用
+            // `notifyPlaybackEnded(pickcode:)`（自动下一集）；不再根据播放历史里的 completed 猜测。
+            .onChange(of: playlistBridge.pendingRequest) { _, request in
+                if let request { handlePlaylistRequest(request) }
+            }
+            // 打开新的播放目标时：不是从播放列表切集进来的（例如播放历史里点一条）就清空队列
+            .onChange(of: target?.pickcode) { _, newPickcode in
+                syncPlaylistTarget(newPickcode)
+            }
+    }
+
+    private func syncPlaylistTarget(_ newPickcode: String?) {
+        guard let newPickcode else { return }
+        if playlistBridge.currentPickcode != newPickcode {
+            playlistBridge.load(queue: .empty, startingAt: newPickcode)
+        }
+    }
+
+    private var accountPlaylistObservedList: some View {
+        playlistObservedList
+            // 切换账号：清空播放列表状态并重新同步「自动下一集」开关
+            .onChange(of: accountKey) { _, _ in
                 playlistBridge.reset()
+                playlistBridge.refreshAutoAdvance()
             }
-        }) { item in
-            // `.id(item.id)`：切集时换一个新的 PlayerTarget（新 UUID），播放页连同旧播放器一起销毁
-            // （onDisappear 里 stopPlayback + 保存进度），新播放页用这次重新解析的直链重新起播。
-            LocalPlayerView(title: item.title, url: item.url, pickcode: item.pickcode)
-                .id(item.id)
-                .environment(playlistBridge)
-        }
-        .sheet(item: $actionTarget, onDismiss: {
-            performPendingAction()
-        }) { item in
-            FileActionSheet(item: item,
-                            onRename: { requestFileAction(.rename, for: item) },
-                            onMove: { requestFileAction(.move, for: item) },
-                            onDelete: { requestFileAction(.delete, for: item) })
-        }
-        .alert("重命名", isPresented: Binding(get: { renameTarget != nil },
-                                             set: { if !$0 { renameTarget = nil } })) {
-            TextField("名称", text: $renameText)
-            Button("确定") { commitRename() }
-            Button("取消", role: .cancel) { renameTarget = nil }
-        }
-        .alert("新建文件夹", isPresented: $showNewFolder) {
-            TextField("名称", text: $newFolderName)
-            Button("创建") { createFolder() }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("删除这个项目？",
-                            isPresented: Binding(get: { deleteTarget != nil },
-                                                 set: { if !$0 { deleteTarget = nil } }),
-                            titleVisibility: .visible) {
-            Button("删除", role: .destructive) { commitDelete() }
-            Button("取消", role: .cancel) { deleteTarget = nil }
-        } message: {
-            Text(deleteTarget?.name ?? "")
-        }
-        .sheet(isPresented: Binding(get: { moveTarget != nil },
-                                    set: { if !$0 { moveTarget = nil } })) {
-            FolderPicker { cid, _ in
-                commitMove(to: cid)
+            .onAppear {
+                // 每次回到云盘页面都同步当前账号的播放历史（仅读本地 UserDefaults）
+                if cid == "0" { historyStore.reload() }
             }
-            .environmentObject(auth)
+    }
+
+    // MARK: 播放入口宿主 / 解析中遮罩
+
+    private var backgroundHostedList: some View {
+        accountPlaylistObservedList
+            .background { historyHost }
+    }
+
+    /// 始终存在的隐藏宿主：承载播放历史 sheet 与失败提示，
+    /// 避免和本视图已有的动作面板 / 移动文件夹 sheet 抢同一个 presentation 通道。
+    private var historyHost: some View {
+        Color.clear
+            .sheet(isPresented: $showHistory, onDismiss: {
+                playPendingHistory()
+            }) {
+                historySheet()
+            }
+            .alert(playbackErrorTitle, isPresented: playbackErrorPresented) {
+                Button("好", role: .cancel) { playbackError = nil }
+            } message: {
+                Text(playbackError ?? "")
+            }
+    }
+
+    private var overlayedList: some View {
+        backgroundHostedList
+            .overlay { resolvingOverlay }
+    }
+
+    @ViewBuilder
+    private var resolvingOverlay: some View {
+        if resolving {
+            ZStack {
+                Color.black.opacity(0.25).ignoresSafeArea()
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text(resolvingName)
+                        .font(.caption2)
+                        .lineLimit(1)
+                        .frame(maxWidth: 220)
+                }
+                .padding(20)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
         }
+    }
+
+    // MARK: 播放页（全屏）
+
+    private var playerPresentedList: some View {
+        overlayedList
+            .fullScreenCover(item: $target, onDismiss: {
+                // 播放页真正关闭（不是切集）时清空队列
+                if target == nil {
+                    playlistBridge.reset()
+                }
+            }) { item in
+                // `.id(item.id)`：切集时换一个新的 PlayerTarget（新 UUID），播放页连同旧播放器一起销毁
+                // （onDisappear 里 stopPlayback + 保存进度），新播放页用这次重新解析的直链重新起播。
+                playerCover(for: item)
+            }
+    }
+
+    private func playerCover(for item: PlayerTarget) -> some View {
+        LocalPlayerView(title: item.title, url: item.url, pickcode: item.pickcode)
+            .id(item.id)
+            .environment(playlistBridge)
+    }
+
+    // MARK: 文件动作面板 / 重命名
+
+    private var actionSheetPresentedList: some View {
+        playerPresentedList
+            .sheet(item: $actionTarget, onDismiss: {
+                performPendingAction()
+            }) { item in
+                actionSheet(for: item)
+            }
+    }
+
+    private func actionSheet(for item: DirectFile) -> some View {
+        FileActionSheet(item: item,
+                        onRename: { requestFileAction(.rename, for: item) },
+                        onMove: { requestFileAction(.move, for: item) },
+                        onDelete: { requestFileAction(.delete, for: item) })
+    }
+
+    private var renamePresentedList: some View {
+        actionSheetPresentedList
+            .alert("重命名", isPresented: renamePresented) {
+                TextField("名称", text: $renameText)
+                Button("确定") { commitRename() }
+                Button("取消", role: .cancel) { renameTarget = nil }
+            }
+    }
+
+    // MARK: 新建文件夹 / 删除 / 移动
+
+    private var newFolderPresentedList: some View {
+        renamePresentedList
+            .alert("新建文件夹", isPresented: $showNewFolder) {
+                TextField("名称", text: $newFolderName)
+                Button("创建") { createFolder() }
+                Button("取消", role: .cancel) {}
+            }
+    }
+
+    private var deletePresentedList: some View {
+        newFolderPresentedList
+            .confirmationDialog("删除这个项目？",
+                                isPresented: deletePresented,
+                                titleVisibility: .visible) {
+                Button("删除", role: .destructive) { commitDelete() }
+                Button("取消", role: .cancel) { deleteTarget = nil }
+            } message: {
+                Text(deleteTarget?.name ?? "")
+            }
+    }
+
+    // MARK: presentation 用的 Bool 绑定（原来内联在 body 里的 Binding(get:set:)）
+
+    private var playbackErrorPresented: Binding<Bool> {
+        Binding(get: { playbackError != nil },
+                set: { newValue in if !newValue { playbackError = nil } })
+    }
+
+    private var renamePresented: Binding<Bool> {
+        Binding(get: { renameTarget != nil },
+                set: { newValue in if !newValue { renameTarget = nil } })
+    }
+
+    private var deletePresented: Binding<Bool> {
+        Binding(get: { deleteTarget != nil },
+                set: { newValue in if !newValue { deleteTarget = nil } })
+    }
+
+    private var movePresented: Binding<Bool> {
+        Binding(get: { moveTarget != nil },
+                set: { newValue in if !newValue { moveTarget = nil } })
     }
 
     // MARK: - 派生状态
