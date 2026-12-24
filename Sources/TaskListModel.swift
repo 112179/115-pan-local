@@ -443,8 +443,9 @@ enum ObservedCompletionScope {
 
 // MARK: - 刷新/轮询策略
 enum PollPolicy {
-    /// 基础轮询间隔（秒）
-    static let baseInterval: TimeInterval = 10
+    /// 基础轮询间隔（秒）：普通环境 10 秒；容器（Gnoix/LiveContainer）里 dyld 介入和文件访问更重，
+    /// 轮询放到 20 秒以减半后台 API/JSON/日志开销（容器检测见 `RuntimeEnvironment`）。
+    static let baseInterval: TimeInterval = RuntimeEnvironment.isContainer ? 20 : 10
     /// 连续失败时的最大间隔（秒）
     static let maxInterval: TimeInterval = 60
     /// 自动刷新最多覆盖多少页（防止翻了多少页每 10 秒就打多少个请求）

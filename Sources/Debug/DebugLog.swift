@@ -169,6 +169,8 @@ final class DebugLog: @unchecked Sendable {
     }
 
     private static func postChange() {
+        // 日志查询页只在打开时监听刷新；没人打开时不必每次 API 请求都派发一次主线程通知
+        guard LogViewerView.isOpen else { return }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .debugLogDidChange, object: nil)
         }

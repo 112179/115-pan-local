@@ -16,6 +16,9 @@ struct LogViewerView: View {
     @State private var apiRecords: [DebugAPIRecord] = []
     @State private var copiedMessage: String?
 
+    /// 只有日志查询页打开时才需要接收日志刷新通知（DebugLog.postChange 检查此标志）
+    static var isOpen = false
+
     var body: some View {
         List {
             Section {
@@ -84,7 +87,11 @@ struct LogViewerView: View {
                 .accessibilityLabel("复制当前列表")
             }
         }
-        .onAppear { reload() }
+        .onAppear {
+            Self.isOpen = true
+            reload()
+        }
+        .onDisappear { Self.isOpen = false }
         .onReceive(NotificationCenter.default.publisher(for: .debugLogDidChange)) { _ in
             reload()
         }

@@ -431,8 +431,13 @@ struct API115 {
         if list.isEmpty, let nested = obj["data"] as? [String: Any] {
             list = (nested["tasks"] as? [[String: Any]]) ?? []
         }
-        // 调试记录：保留这一页的原始字段名和值（敏感字段已打码），便于核对 add_time / finish_time
-        DebugLog.shared.recordTasks(stat: stat, page: page, raw: list)
+        // 调试记录：容器里 dyld/文件访问更重，只保留原始字段名和条数，不再逐条遍历 50 条记录的所有字段值
+        let pageKeys = Set(list.flatMap { $0.keys }).sorted()
+        if RuntimeEnvironment.isContainer {
+            DebugLog.shared.log("tasks", "stat=\(stat) page=\(page) count=\(list.count) container keys=[\(pageKeys.joined(separator: ","))]")
+        } else {
+            DebugLog.shared.recordTasks(stat: stat, page: page, raw: list)
+        }
 
         var result: [DirectTask] = []
         for raw in list {

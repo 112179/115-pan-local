@@ -26,8 +26,14 @@ struct RootView: View {
             }
         }
         .statusBarHidden(false)
-        // 启动即预热播放引擎（创建单例 + 预编译杜比视界双层管线），不把一次性开销留在起播路径上
-        .task { await AetherPlayerViewController.prewarm() }
+        // 启动即预热播放引擎（创建单例 + 预编译杜比视界双层管线），不把一次性开销留在起播路径上。
+        // 容器里 dyld / Metal 初始化更重，延迟到首次进入播放页前执行，避免拖慢启动与首屏。
+        .task {
+            if RuntimeEnvironment.isContainer {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            await AetherPlayerViewController.prewarm()
+        }
     }
 }
 
