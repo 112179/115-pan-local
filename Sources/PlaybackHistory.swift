@@ -393,6 +393,8 @@ final class PlaybackHistoryStore {
     /// 返回迁移后的映射以及是否有变化。
     private static func migrateGlobalLegacy(into existing: [String: Double],
                                             defaults: UserDefaults) -> (map: [String: Double], changed: Bool) {
+        // 迁移完成后不再每次启动都扫描整个 UserDefaults plist（容器里路径 hook 使这一步更贵）
+        guard !defaults.bool(forKey: legacyMigratedFlag) else { return (existing, false) }
         var map = existing
         var changed = false
         let prefix = legacyPositionPrefix

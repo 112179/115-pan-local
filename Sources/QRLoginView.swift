@@ -3,6 +3,7 @@ import CoreImage
 
 struct QRLoginView: View {
     @EnvironmentObject private var auth: AuthStore
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var token: QRToken?
     @State private var status = 0
@@ -231,6 +232,7 @@ struct QRLoginView: View {
                 return .aborted
             }
             if Task.isCancelled || gen != generation { return .aborted }
+            guard scenePhase == .active else { continue }
 
             do {
                 let value = try await API115.qrStatus(token)

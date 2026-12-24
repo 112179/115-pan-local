@@ -431,12 +431,13 @@ struct API115 {
         if list.isEmpty, let nested = obj["data"] as? [String: Any] {
             list = (nested["tasks"] as? [[String: Any]]) ?? []
         }
-        // 调试记录：容器里 dyld/文件访问更重，只保留原始字段名和条数，不再逐条遍历 50 条记录的所有字段值
-        let pageKeys = Set(list.flatMap { $0.keys }).sorted()
-        if RuntimeEnvironment.isContainer {
-            DebugLog.shared.log("tasks", "stat=\(stat) page=\(page) count=\(list.count) container keys=[\(pageKeys.joined(separator: ","))]")
-        } else {
+        // 调试记录：按日志页是否打开决定是否做逐条字段快照（容器里轮询时省掉整页字段遍历，
+        // 同时保留真机/打开日志页时的完整诊断能力）
+        if LogViewerView.isOpen {
             DebugLog.shared.recordTasks(stat: stat, page: page, raw: list)
+        } else {
+            let pageKeys = Set(list.flatMap { $0.keys }).sorted()
+            DebugLog.shared.log("tasks", "stat=\(stat) page=\(page) count=\(list.count) keys=[\(pageKeys.joined(separator: ","))]")
         }
 
         var result: [DirectTask] = []

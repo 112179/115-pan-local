@@ -167,7 +167,6 @@ final class AetherPlayerViewController: UIViewController {
                 default:
                     break
                 }
-                self.report()
             }
             .store(in: &bag)
 
@@ -201,7 +200,7 @@ final class AetherPlayerViewController: UIViewController {
             .store(in: &bag)
 
         engine.clock.$sourceTime
-            .receive(on: RunLoop.main)
+            .throttle(for: .milliseconds(80), scheduler: RunLoop.main, latest: true)
             .sink { [weak self] time in
                 self?.subtitleOverlay.time = time
             }
@@ -405,7 +404,8 @@ final class AetherPlayerViewController: UIViewController {
     private func startTimer() {
         timer?.invalidate()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            // Timer 已挂在主 RunLoop，直接以 MainActor 身份执行，避免每 0.5s 额外派发一个 Task
+            MainActor.assumeIsolated {
                 guard let self, self.engine?.state != .idle else { return }
                 self.report()
             }

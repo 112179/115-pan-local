@@ -161,7 +161,8 @@ struct BrowserList: View {
     @State private var showNewFolder = false
     @State private var newFolderName = ""
 
-    private let pageSize = 500
+    /// 容器里单页收敛到 150，降低首次 JSON 解析 + SwiftUI 行 diff 的主线程尖峰（仍可「加载更多」）
+    private let pageSize = RuntimeEnvironment.isContainer ? 150 : 500
 
     var body: some View {
         presentationChain

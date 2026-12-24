@@ -29,8 +29,13 @@ struct RootView: View {
         // 启动即预热播放引擎（创建单例 + 预编译杜比视界双层管线），不把一次性开销留在起播路径上。
         // 容器里 dyld / Metal 初始化更重，延迟到首次进入播放页前执行，避免拖慢启动与首屏。
         .task {
+            guard auth.isLoggedIn else { return }
+            // 容器里 dyld / Metal 初始化更重，延迟到启动首屏稳定后再预热；
+            // 未登录时不预热，避免白占引擎内存。
             if RuntimeEnvironment.isContainer {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+            } else {
+                try? await Task.sleep(nanoseconds: 300_000_000)
             }
             await AetherPlayerViewController.prewarm()
         }

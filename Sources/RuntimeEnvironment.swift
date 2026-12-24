@@ -15,8 +15,5 @@ enum RuntimeEnvironment {
         "LCTweakFolder",
     ]
 
-    static let isContainer: Bool = {
-        let env = ProcessInfo.processInfo.environment
-        return keys.contains { env[$0] != nil }
-    }()
+    static let isContainer: Bool = keys.contains { getenv($0) != nil }
 }

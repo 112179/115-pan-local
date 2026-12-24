@@ -20,7 +20,6 @@ struct TasksView: View {
 
     /// 每页条数：与 API115.tasks(page:stat:) 请求里的 page_size 保持一致（那里写死 50）
     static let pageSize = 50
-    private static let pollInterval: UInt64 = 10_000_000_000
 
     // 列表状态机（纯逻辑，见 TaskListModel.swift）
     @State private var list = TaskListState<DirectTask>(pageSize: TasksView.pageSize)

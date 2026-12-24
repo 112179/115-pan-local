@@ -17,7 +17,7 @@ struct LogViewerView: View {
     @State private var copiedMessage: String?
 
     /// 只有日志查询页打开时才需要接收日志刷新通知（DebugLog.postChange 检查此标志）
-    static var isOpen = false
+    nonisolated(unsafe) static var isOpen = false
 
     var body: some View {
         List {
@@ -206,17 +206,22 @@ struct LogViewerView: View {
     }
 
     private func reload() {
-        logs = DebugLog.shared.logEntries(limit: 2000)
-        apiRecords = DebugLog.shared.apiRecords(limit: 300)
+        // 日志页打开期间查最近 200 条即可，避免每次通知都拷贝 2000 条并重排大量行
+        logs = DebugLog.shared.logEntries(limit: 200)
+        apiRecords = DebugLog.shared.apiRecords(limit: 100)
     }
 
     // MARK: - 格式化
 
-    private func timeText(_ timestamp: Double) -> String {
+    private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter.string(from: Date(timeIntervalSince1970: timestamp))
+        return formatter
+    }()
+
+    private func timeText(_ timestamp: Double) -> String {
+        Self.timeFormatter.string(from: Date(timeIntervalSince1970: timestamp))
     }
 
     private func requestLine(_ record: DebugAPIRecord) -> String {
