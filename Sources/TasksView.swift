@@ -236,10 +236,6 @@ struct TasksView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("任务")
         .refreshable { await manualRefresh() }
-        // 调试服务（MCP trigger_refresh）要求立即刷新任务列表
-        .onReceive(NotificationCenter.default.publisher(for: .debugRefreshTasks)) { _ in
-            Task { await manualRefresh() }
-        }
         .safeAreaInset(edge: .bottom) {
             if selectionMode { batchBar }
         }

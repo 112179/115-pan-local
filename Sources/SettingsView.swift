@@ -23,9 +23,6 @@ struct SettingsView: View {
     @AppStorage("player.hardware") private var hardware = true
     /// 自动连播（默认关闭）：只有开启后，当前目录队列播完才会自动切到下一项
     @AppStorage("player.autoNext") private var autoNext = false
-    /// MCP 调试服务（默认关闭）：开启后在本机回环地址起一个只给本机调试用的 MCP 服务器
-    @AppStorage("debug.mcpEnabled") private var mcpEnabled = false
-    @StateObject private var mcpServer = MCPDebugServer.shared
 
     private var historyStore: PlaybackHistoryStore { .shared }
 
@@ -134,20 +131,15 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("MCP 调试服务", isOn: $mcpEnabled)
-                if mcpEnabled {
-                    LabeledContent("地址", value: mcpServer.endpoint)
-                    LabeledContent("状态", value: mcpServer.statusText)
-                    Button {
-                        UIPasteboard.general.string = mcpServer.endpoint
-                    } label: {
-                        Label("复制地址", systemImage: "doc.on.doc")
-                    }
+                NavigationLink {
+                    LogViewerView()
+                } label: {
+                    Label("日志查询", systemImage: "doc.text.magnifyingglass")
                 }
             } header: {
                 Text("调试")
             } footer: {
-                Text("仅监听本机 127.0.0.1，默认关闭。提供只读诊断（日志 / API 事件 / 任务原始字段 / 播放器起播阶段 / 横屏事件）与写入工具（切换播放设置、清缓存、触发任务刷新）。仅在 App 前台及退到后台后约 30 秒内可访问，用完请关闭。")
+                Text("查看本次运行期间记录的诊断日志与 API 请求（只含脱敏元数据，不含 Cookie、请求体或完整直链），支持按关键词筛选、复制和分享。重启 App 后日志会清空。")
             }
 
             Section("关于") {
@@ -161,10 +153,6 @@ struct SettingsView: View {
             if tests.isEmpty { tests = Cipher115.selfTest() }
             // 设置页显示的历史条数先同步当前账号
             historyStore.reload()
-            MCPDebugServer.shared.syncWithSetting()
-        }
-        .onChange(of: mcpEnabled) { _, enabled in
-            MCPDebugServer.shared.setEnabled(enabled)
         }
         .confirmationDialog("\(confirmationTitle)",
                             isPresented: Binding(get: { confirmation != nil },

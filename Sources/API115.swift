@@ -346,8 +346,17 @@ struct API115 {
         guard http.statusCode == 200 else { throw API115Error.http(http.statusCode) }
         let obj = try checkState(json(data))
         guard let quota = Self.parseCloudDownloadQuota(obj) else {
+            let topKeys = obj.keys.sorted().joined(separator: ",")
+            var dataKeys = ""
+            if let nested = obj["data"] as? [String: Any] {
+                dataKeys = nested.keys.sorted().joined(separator: ",")
+            } else if let list = obj["data"] as? [[String: Any]] {
+                dataKeys = list.first?.keys.sorted().joined(separator: ",") ?? ""
+            }
+            DebugLog.shared.log("quota", "get_quota_info 解析失败 topKeys=[\(topKeys)] dataKeys=[\(dataKeys)]")
             throw API115Error.data("云下载次数数据格式异常")
         }
+        DebugLog.shared.log("quota", "get_quota_info remaining=\(quota.remaining) total=\(quota.total.map(String.init) ?? "-") used=\(quota.used.map(String.init) ?? "-")")
         return quota
     }
 
@@ -364,7 +373,7 @@ struct API115 {
             return nil
         }
         func remainingValue(_ dict: [String: Any]) -> Int? {
-            for key in ["surplus", "remain", "remaining", "left"] {
+            for key in ["quota", "surplus", "remain", "remaining", "left"] {
                 if let value = intValue(dict[key]) { return max(0, value) }
             }
             return nil

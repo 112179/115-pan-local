@@ -1,8 +1,8 @@
 import Foundation
 
 extension Notification.Name {
-    /// 调试服务（MCP 的 `trigger_refresh` 工具）要求刷新任务列表；`TasksView` 监听后调用 `manualRefresh()`。
-    static let debugRefreshTasks = Notification.Name("pan115.debug.refreshTasks")
+    /// 诊断日志或 API 事件变化（日志查询页监听后刷新）
+    static let debugLogDidChange = Notification.Name("pan115.debug.logDidChange")
 }
 
 // MARK: - 记录模型（全部 Codable + Sendable，时间统一用 epoch 秒）
@@ -135,6 +135,7 @@ final class DebugLog: @unchecked Sendable {
             logs.removeFirst(logs.count - Self.maxLogs)
         }
         lock.unlock()
+        Self.postChange()
     }
 
     // MARK: API 事件
@@ -164,6 +165,13 @@ final class DebugLog: @unchecked Sendable {
             api.removeFirst(api.count - Self.maxAPI)
         }
         lock.unlock()
+        Self.postChange()
+    }
+
+    private static func postChange() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .debugLogDidChange, object: nil)
+        }
     }
 
     /// query 脱敏：只保留白名单 key 的值，其余 key 的值写成 `<redacted>`；不保留完整 URL
