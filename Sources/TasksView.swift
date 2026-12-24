@@ -47,8 +47,7 @@ struct TasksView: View {
     @State private var selection = TaskSelection()
     @State private var pendingDelete: DirectTask?
     @State private var pendingBatchDelete = false
-    @State private var showAdd = false
-    @State private var seed = ""
+    @State private var addRequest: AddTaskRequest?
 
     /// 本地记录的“首次观察到完成”时间（观察值，不是 115 的完成时间）
     @State private var observedTimes: [String: Double] = [:]
@@ -85,6 +84,12 @@ struct TasksView: View {
         var result: OpResult = .skipped
         var vanished: [String] = []
         var authoritative = false
+    }
+
+    /// 新建云下载的请求：item 驱动 sheet，把预填内容随请求一起带过去，避免「先设 seed 再布尔置真」的时序问题
+    private struct AddTaskRequest: Identifiable {
+        let id = UUID()
+        let seed: String
     }
 
     // MARK: - 视图
@@ -239,8 +244,8 @@ struct TasksView: View {
             if selectionMode { batchBar }
         }
         .toolbar { toolbarContent }
-        .sheet(isPresented: $showAdd) {
-            AddTaskSheet(seed: seed)
+        .sheet(item: $addRequest) { request in
+            AddTaskSheet(seed: request.seed)
                 .environmentObject(auth)
         }
         .confirmationDialog("删除这个任务？",
@@ -299,8 +304,7 @@ struct TasksView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button {
-                seed = ""
-                showAdd = true
+                addRequest = AddTaskRequest(seed: "")
             } label: {
                 Image(systemName: "plus")
             }
@@ -955,8 +959,7 @@ struct TasksView: View {
             error = "剪贴板里没有链接"
             return
         }
-        seed = text
-        showAdd = true
+        addRequest = AddTaskRequest(seed: text)
     }
 }
 

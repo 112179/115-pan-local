@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct AddTaskSheet: View {
     @EnvironmentObject private var auth: AuthStore
@@ -8,13 +9,18 @@ struct AddTaskSheet: View {
     // 记住上次选择的保存目录，下次打开默认使用它
     @AppStorage("addTask.folderID") private var folderID = "0"
     @AppStorage("addTask.folderName") private var folderName = "根目录"
-    @State private var showPicker = false
-    @State private var pickerStart: DirRoute?
+    @State private var pickerRequest: FolderPickerRequest?
     @ObservedObject private var favorites = FolderFavorites.shared
     @State private var busy = false
     @State private var cancelRequested = false
     @State private var message: String?
     @State private var error: String?
+
+    /// 目录选择器的请求：item 驱动 sheet，连带起始目录一起打包，避免两个状态之间的时序问题
+    private struct FolderPickerRequest: Identifiable {
+        let id = UUID()
+        let start: DirRoute?
+    }
 
     init(seed: String = "") {
         _text = State(initialValue: seed)
@@ -39,8 +45,7 @@ struct AddTaskSheet: View {
 
                 Section("保存到") {
                     Button {
-                        pickerStart = nil
-                        showPicker = true
+                        pickerRequest = FolderPickerRequest(start: nil)
                     } label: {
                         HStack {
                             Image(systemName: "folder.fill").foregroundStyle(.blue)
@@ -59,8 +64,7 @@ struct AddTaskSheet: View {
                     Section {
                         ForEach(favorites.items) { fav in
                             Button {
-                                pickerStart = DirRoute(id: fav.id, name: fav.name)
-                                showPicker = true
+                                pickerRequest = FolderPickerRequest(start: DirRoute(id: fav.id, name: fav.name))
                             } label: {
                                 HStack {
                                     Image(systemName: "star.fill").foregroundStyle(.yellow)
@@ -122,16 +126,46 @@ struct AddTaskSheet: View {
                         Button("开始下载") { submit() }
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        pasteFromClipboard()
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                    }
+                    .disabled(busy)
+                    .accessibilityLabel("粘贴剪贴板内容")
+                }
             }
             .interactiveDismissDisabled(busy)
-            .sheet(isPresented: $showPicker, onDismiss: { pickerStart = nil }) {
-                FolderPicker(start: pickerStart) { cid, name in
+            .sheet(item: $pickerRequest) { request in
+                FolderPicker(start: request.start) { cid, name in
                     folderID = cid
                     folderName = name
                 }
                 .environmentObject(auth)
             }
         }
+    }
+
+    /// 把剪贴板文本填进输入框：输入框为空时直接填入，已有内容时换行追加（不覆盖）。
+    /// 系统自己会弹「允许粘贴」提示，这里不需要处理权限。
+    @MainActor
+    private func pasteFromClipboard() {
+        guard !busy else { return }
+        guard let clip = UIPasteboard.general.string?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !clip.isEmpty else {
+            error = "剪贴板里没有可粘贴的内容"
+            return
+        }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            text = clip
+        } else if text.hasSuffix("\n") {
+            text += clip
+        } else {
+            text += "\n" + clip
+        }
+        error = nil
     }
 
     private func submit() {
@@ -343,18 +377,22 @@ struct FolderPicker: View {
     @Environment(\.dismiss) private var dismiss
 
     let onPick: (String, String) -> Void
-    @State private var path: [DirRoute]
+    @State private var root: DirRoute
+    @State private var path: [DirRoute] = []
 
-    /// start 不为空时直接进入该文件夹（用于从收藏列表点进来）
+    private static let rootRoute = DirRoute(id: "0", name: "根目录")
+
+    /// start 不为空时把该文件夹当作导航根（用于从收藏列表点进来，直接看到它的子文件夹和「保存到它」）
     init(start: DirRoute? = nil, onPick: @escaping (String, String) -> Void) {
         self.onPick = onPick
-        _path = State(initialValue: start.map { [$0] } ?? [])
+        _root = State(initialValue: start ?? Self.rootRoute)
     }
 
     var body: some View {
         NavigationStack(path: $path) {
-            FolderLevel(cid: "0", name: "根目录", onPick: pick)
-                .navigationTitle("选择文件夹")
+            FolderLevel(cid: root.id, name: root.name, onPick: pick)
+                .id(root.id)   // root 切换时重建层级状态与加载
+                .navigationTitle(root.id == "0" ? "选择文件夹" : root.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .navigationDestination(for: DirRoute.self) { route in
                     FolderLevel(cid: route.id, name: route.name, onPick: pick)
@@ -363,6 +401,14 @@ struct FolderPicker: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("取消") { dismiss() }
+                    }
+                    if root.id != "0" {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("根目录") {
+                                path.removeAll()
+                                root = Self.rootRoute
+                            }
+                        }
                     }
                 }
         }
