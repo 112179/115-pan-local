@@ -15,6 +15,14 @@ struct AddTaskSheet: View {
     @State private var cancelRequested = false
     @State private var message: String?
     @State private var error: String?
+    @State private var quotaState: QuotaState = .loading
+    @State private var quotaRequestID = 0
+
+    private enum QuotaState: Equatable {
+        case loading
+        case loaded(CloudDownloadQuota)
+        case failed(String)
+    }
 
     /// 目录选择器的请求：item 驱动 sheet，连带起始目录一起打包，避免两个状态之间的时序问题
     private struct FolderPickerRequest: Identifiable {
@@ -29,20 +37,6 @@ struct AddTaskSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    TextEditor(text: $text)
-                        .frame(minHeight: 130)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.system(.footnote, design: .monospaced))
-                        // 提交期间不让改动输入，避免提交完回填剩余链接时把用户新输入覆盖掉
-                        .disabled(busy)
-                } header: {
-                    Text("下载链接")
-                } footer: {
-                    Text("支持 magnet / ed2k / http / 115 分享链接，每行一个。提交完成后，没成功的链接会留在输入框里，改完可以再点开始下载重试。")
-                }
-
                 Section("保存到") {
                     Button {
                         pickerRequest = FolderPickerRequest(start: nil)
@@ -87,6 +81,8 @@ struct AddTaskSheet: View {
                     }
                 }
 
+                quotaSection
+
                 if let message {
                     Section {
                         Label {
@@ -105,6 +101,20 @@ struct AddTaskSheet: View {
                             .foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                }
+
+                Section {
+                    TextEditor(text: $text)
+                        .frame(minHeight: 130)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.footnote, design: .monospaced))
+                        // 提交期间不让改动输入，避免提交完回填剩余链接时把用户新输入覆盖掉
+                        .disabled(busy)
+                } header: {
+                    Text("下载链接")
+                } footer: {
+                    Text("支持 magnet / ed2k / http / 115 分享链接，每行一个。提交完成后，没成功的链接会留在输入框里，改完可以再点开始下载重试。")
                 }
             }
             .navigationTitle("新建云下载")
@@ -144,6 +154,61 @@ struct AddTaskSheet: View {
                 }
                 .environmentObject(auth)
             }
+            .task { await loadQuota() }
+        }
+    }
+
+    @ViewBuilder
+    private var quotaSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                Image(systemName: "bolt.circle.fill")
+                    .foregroundStyle(.orange)
+                Text("剩余云下载次数")
+                Spacer()
+                switch quotaState {
+                case .loading:
+                    ProgressView()
+                        .controlSize(.small)
+                case .loaded(let quota):
+                    Text("\(quota.remaining) 次")
+                        .font(.body.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(quota.remaining > 0 ? Color.primary : Color.red)
+                case .failed:
+                    Button("重试") {
+                        Task { await loadQuota() }
+                    }
+                    .font(.footnote)
+                }
+            }
+        } footer: {
+            if case .failed(let reason) = quotaState {
+                Text("获取失败：\(reason)")
+            }
+        }
+    }
+
+    @MainActor
+    private func loadQuota() async {
+        quotaRequestID += 1
+        let requestID = quotaRequestID
+        guard auth.isLoggedIn else {
+            quotaState = .failed("未登录")
+            return
+        }
+        quotaState = .loading
+        do {
+            let quota = try await auth.api.cloudDownloadQuota()
+            guard requestID == quotaRequestID else { return }
+            quotaState = .loaded(quota)
+        } catch {
+            guard requestID == quotaRequestID else { return }
+            if case API115Error.sessionExpired = error {
+                auth.logout()
+                return
+            }
+            quotaState = .failed(error.localizedDescription)
         }
     }
 
@@ -231,6 +296,9 @@ struct AddTaskSheet: View {
             // 但只在登录会话还是提交开始时那一个时才登出——旧会话报的 990001 不能把中途新登录的账号登出。
             if DownloadSubmissionRunner.shouldLogout(after: result.stop, start: startSession, current: currentSession()) {
                 auth.logout()
+            } else {
+                // 提交可能消耗了云下载次数，重新查询剩余次数
+                await loadQuota()
             }
         }
     }

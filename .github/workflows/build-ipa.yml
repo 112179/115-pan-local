@@ -1,14 +1,8 @@
 name: Build unsigned IPA
 
+# 日常发布使用 VPS xtool 构建，再由 publish-xtool-release.yml 发布到 GitHub Release。
+# 这里只保留手动触发作为 Xcode 构建备用入口，不再在 push / tag 时自动构建。
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE'
-      - '.gitignore'
   workflow_dispatch:
 
 permissions:

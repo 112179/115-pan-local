@@ -34,6 +34,13 @@ struct DirectTask: Identifiable {
     let finishTime: Int
 }
 
+/// 云下载配额（剩余可用次数等）
+struct CloudDownloadQuota: Equatable {
+    let remaining: Int
+    let total: Int?
+    let used: Int?
+}
+
 enum API115Error: LocalizedError {
     case message(String)
     case http(Int)
@@ -324,6 +331,79 @@ struct API115 {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    /// 云下载剩余次数（`ac=get_quota_info`）。
+    ///
+    /// 实际返回结构在不同端/时期有两种形态：
+    /// - `data` 下直接有 `surplus / count / used`；
+    /// - `data` 是数组，或 `data` 内带 `package` 数组，每项是一个配额类型。
+    /// 这里统一解析：优先取顶层 `surplus`，否则累加 `package` 各项的剩余次数。
+    func cloudDownloadQuota() async throws -> CloudDownloadQuota {
+        var comp = URLComponents(string: "https://clouddownload.115.com/web/")!
+        comp.queryItems = [URLQueryItem(name: "ac", value: "get_quota_info")]
+        let (data, http) = try await request(comp.url!)
+        guard http.statusCode == 200 else { throw API115Error.http(http.statusCode) }
+        let obj = try checkState(json(data))
+        guard let quota = Self.parseCloudDownloadQuota(obj) else {
+            throw API115Error.data("云下载次数数据格式异常")
+        }
+        return quota
+    }
+
+    /// 从 `get_quota_info` 的 JSON 中解析剩余云下载次数；解析不出来返回 nil。
+    /// 兼容字段：`surplus` / `remain` / `remaining` / `left`，以及可选的 `count` / `total` / `used`。
+    static func parseCloudDownloadQuota(_ obj: [String: Any]) -> CloudDownloadQuota? {
+        func intValue(_ raw: Any?) -> Int? {
+            if let n = raw as? NSNumber { return n.intValue }
+            if let text = raw as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let value = Int(trimmed) { return value }
+                if let value = Double(trimmed), value.isFinite { return Int(value) }
+            }
+            return nil
+        }
+        func remainingValue(_ dict: [String: Any]) -> Int? {
+            for key in ["surplus", "remain", "remaining", "left"] {
+                if let value = intValue(dict[key]) { return max(0, value) }
+            }
+            return nil
+        }
+        func totalValue(_ dict: [String: Any]) -> Int? {
+            for key in ["count", "total"] {
+                if let value = intValue(dict[key]) { return value }
+            }
+            return nil
+        }
+        func sum(_ list: [CloudDownloadQuota]) -> CloudDownloadQuota {
+            let totals = list.compactMap { $0.total }
+            let used = list.compactMap { $0.used }
+            return CloudDownloadQuota(remaining: list.reduce(0) { $0 + $1.remaining },
+                                      total: totals.isEmpty ? nil : totals.reduce(0, +),
+                                      used: used.isEmpty ? nil : used.reduce(0, +))
+        }
+        func parseContainer(_ dict: [String: Any]) -> CloudDownloadQuota? {
+            if let remaining = remainingValue(dict) {
+                return CloudDownloadQuota(remaining: remaining,
+                                          total: totalValue(dict),
+                                          used: intValue(dict["used"]))
+            }
+            if let packages = dict["package"] as? [[String: Any]] {
+                let parsed = packages.compactMap { parseContainer($0) }
+                guard !parsed.isEmpty else { return nil }
+                return sum(parsed)
+            }
+            return nil
+        }
+
+        if let nested = obj["data"] as? [String: Any], let quota = parseContainer(nested) {
+            return quota
+        }
+        if let list = obj["data"] as? [[String: Any]] {
+            let parsed = list.compactMap { parseContainer($0) }
+            if !parsed.isEmpty { return sum(parsed) }
+        }
+        return parseContainer(obj)
     }
 
     func tasks(page: Int = 1, stat: Int = 12) async throws -> [DirectTask] {

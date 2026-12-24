@@ -1,0 +1,75 @@
+name: Publish xtool IPA to Release
+
+# 发布流程：先在 VPS 上用 xtool 构建并后处理，然后把
+# Pan115Local-<ver>-xtool-sdk26.ipa 与 .sha256 放到 ziliao.071028.xyz，
+# 再推送 tag vX.Y.Z；本工作流只下载已构建产物、校验后发布到 GitHub Release，
+# 不在这里构建 App。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.8.4)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download xtool IPA, verify sha256 and publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${TAG#v}"
+          BASE="https://ziliao.071028.xyz"
+          NAME="Pan115Local-${VER}-xtool-sdk26.ipa"
+          WORK="/tmp/xtool-release-${TAG}"
+          mkdir -p "$WORK"
+
+          curl -fL --retry 3 --connect-timeout 15 --max-time 180 -o "$WORK/$NAME" "$BASE/$NAME"
+          curl -fL --retry 3 --connect-timeout 15 --max-time 30 -o "$WORK/$NAME.sha256" "$BASE/$NAME.sha256"
+          EXPECTED="$(awk '{print $1}' "$WORK/$NAME.sha256")"
+          echo "${EXPECTED}  $WORK/$NAME" | sha256sum -c -
+
+          cp "$WORK/$NAME" "$WORK/Pan115Local-${VER}-unsigned.ipa"
+          cp "$WORK/$NAME" "$WORK/Pan115Local-${VER}-xtool-unsigned.ipa"
+          sha256sum "$WORK/Pan115Local-${VER}-unsigned.ipa" | awk '{print $1}' > "$WORK/Pan115Local-${VER}.sha256"
+          ls -lh "$WORK"
+
+          NOTES="$GITHUB_WORKSPACE/docs/releases/${TAG}.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$WORK/Pan115Local-${VER}-unsigned.ipa" \
+              "$WORK/Pan115Local-${VER}-xtool-unsigned.ipa" \
+              "$WORK/Pan115Local-${VER}.sha256" --clobber
+            if [ -f "$NOTES" ]; then
+              gh release edit "$TAG" --notes-file "$NOTES" --latest
+            fi
+          elif [ -f "$NOTES" ]; then
+            gh release create "$TAG" \
+              "$WORK/Pan115Local-${VER}-unsigned.ipa" \
+              "$WORK/Pan115Local-${VER}-xtool-unsigned.ipa" \
+              "$WORK/Pan115Local-${VER}.sha256" \
+              --title "115 云下载 Local ${TAG}" \
+              --notes-file "$NOTES" --latest
+          else
+            gh release create "$TAG" \
+              "$WORK/Pan115Local-${VER}-unsigned.ipa" \
+              "$WORK/Pan115Local-${VER}-xtool-unsigned.ipa" \
+              "$WORK/Pan115Local-${VER}.sha256" \
+              --title "115 云下载 Local ${TAG}" --generate-notes --latest
+          fi
