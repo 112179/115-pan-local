@@ -55,7 +55,7 @@ final class AuthStore: ObservableObject {
     init() {
         let saved = Keychain.read("cookie115") ?? ""
         // `_A1_` 是 web 分支的会话，直链接口会返回 errno 99；
-        // 需要重新用 alipaymini 分支扫码（`UID=…_R2_…`）。
+        // 需要重新扫码；v1.8.8 起使用 115 原生 ios 分支登录，与使用 alipaymini 分支的 App 分端共存，避免互踢下线。
         if saved.contains("UID="), saved.contains("_A1_") {
             cookie = ""
             Keychain.delete("cookie115")

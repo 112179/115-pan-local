@@ -97,7 +97,7 @@ struct API115 {
     let cookie: String
 
     init(cookie: String) {
-        // 注意：UID 的后缀（如 `_A1_xxxxxxxx`）是 115 会话标识的一部分，
+        // 注意：UID 的后缀（如 `_A1_` / `_R2_` / ios 原生会话后缀）是 115 会话标识的一部分，
         // 不能改写，否则整个会话失效（990001）。只有请求体里的 user_id 用数字前缀。
         self.cookie = cookie
     }
@@ -229,13 +229,15 @@ struct API115 {
     }
 
     static func qrLogin(uid: String) async throws -> String {
-        var comp = URLComponents(string: "https://qrcodeapi.115.com/app/1.0/alipaymini/1.0/login/qrcode/")!
+        // ios 分支要求 User-Agent 为原生客户端标识 UPhone/1.0.0（参考 p115client），
+        // 返回原生 iPhone 会话 Cookie，与 alipaymini（_R2_）端会话隔离，不会互相顶下线。
+        var comp = URLComponents(string: "https://qrcodeapi.115.com/app/1.0/ios/1.0/login/qrcode/")!
         comp.query = nil
         let body = Array("account=\(uid)".utf8)
         let (data, http) = try await API115(cookie: "").request(comp.url!,
                                                                method: "POST",
                                                                body: body,
-                                                               userAgent: userAgent)
+                                                               userAgent: "UPhone/1.0.0")
         guard http.statusCode == 200 else { throw API115Error.http(http.statusCode) }
         let obj = try API115(cookie: "").json(data)
         guard let payload = obj["data"] as? [String: Any],
