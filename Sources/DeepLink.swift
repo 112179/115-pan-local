@@ -40,12 +40,19 @@ final class DeepLinkRouter: ObservableObject {
     }
 
     @Published private(set) var pendingAdd: PendingAdd?
+    private var lastSeed = ""
+    private var lastSubmitAt = Date.distantPast
 
     private init() {}
 
     func submit(seed: String) {
         let trimmed = seed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // Gnoix 经典单开模式可能同时触发 scene 与 delegate 两条投递路径，短时间内相同内容只处理一次
+        let now = Date()
+        if trimmed == lastSeed, now.timeIntervalSince(lastSubmitAt) < 1.5 { return }
+        lastSeed = trimmed
+        lastSubmitAt = now
         pendingAdd = PendingAdd(seed: trimmed)
     }
 
