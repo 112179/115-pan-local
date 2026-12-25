@@ -355,12 +355,34 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         guard !isHome, let url = webView.url else { return }
         guard injectedScriptGeneration != pageGeneration else { return }
         injectedScriptGeneration = pageGeneration
-        let matched = userScripts.matchingScripts(for: url)
-        guard !matched.isEmpty else { return }
+        var candidates = userScripts.matchingScripts(for: url)
+        // 内置 SHub 脚本即使当前域名不在列表里，也先在页面做一次轻量论坛特征预检：
+        // 98堂镜像常会跳转到新域名，预检通过才注入完整脚本，避免 650KB 脚本在所有网页执行。
+        if let builtin = userScripts.scripts.first(where: { $0.enabled && $0.builtin }),
+           !candidates.contains(where: { $0.id == builtin.id }) {
+            candidates.append(builtin)
+        }
+        guard !candidates.isEmpty else { return }
         let gen = pageGeneration
         Task { @MainActor [weak self] in
             guard let self else { return }
-            for script in matched {
+            for script in candidates {
+                guard self.pageGeneration == gen, !self.isHome else { return }
+                if script.builtin {
+                    let precheck = try? await self.webView.evaluateJavaScript(Self.forumPrecheckScript)
+                    let isForum: Bool
+                    if let value = precheck as? Bool {
+                        isForum = value
+                    } else if let number = precheck as? NSNumber {
+                        isForum = number.boolValue
+                    } else {
+                        isForum = false
+                    }
+                    if !isForum {
+                        DebugLog.shared.log("userscript", "跳过 \(script.name)：当前页面未识别为 98堂/镜像论坛")
+                        continue
+                    }
+                }
                 guard self.pageGeneration == gen, !self.isHome else { return }
                 let js = Self.wrappedUserScript(script)
                 do {
@@ -372,6 +394,36 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
             }
         }
     }
+
+    /// 轻量论坛特征预检（与内置 SHub 脚本的 isTargetForumDocument 对应，但不依赖域名白名单）
+    private static let forumPrecheckScript = #"""
+    (function(){
+      try {
+        if (window.top !== window.self) return false;
+        var generator = (document.querySelector('meta[name="generator"]') || {}).content || "";
+        var discuz = (/discuz/i.test(generator) ? 1 : 0)
+          + (document.querySelector("#wp #hd, #hd #nv, #threadlisttableid, #scbar_form, #scform_form") ? 1 : 0)
+          + (document.querySelector('script[src*="static/js/common.js"], link[href*="style_1_common.css"], a[href*="discuz.net"]') ? 1 : 0);
+        if (discuz < 1) return false;
+        var chrome = Array.prototype.slice.call(document.querySelectorAll("#hd, #nv, #ft"));
+        var identity = [(document.querySelector('meta[property="og:site_name"]') || {}).content || ""]
+          .concat(chrome.map(function(n){ return n.textContent || ""; })).join(" ");
+        var known = /(^|\.)(sehuatang\.(net|org)|sehuatang\.[a-z]+|98t\.la|98tang\.[a-z]+)$/i.test(location.hostname);
+        if (known) return true;
+        var branded = /98堂|原色花堂|色花堂|sehuatang|\b98t\b/i.test(identity);
+        if (branded) return true;
+        var sig = {"95":"综合讨论区","141":"网友原创区","143":"求片问答悬赏区","145":"自提字幕区","146":"自译字幕区","155":"原创自拍区"};
+        var matched = {};
+        document.querySelectorAll('a[href*="fid="], a[href*="forum-"]').forEach(function(a){
+          var href = a.getAttribute("href") || "";
+          var m = href.match(/[?&]fid=(\d+)(?:&|$)/) || href.match(/forum-(\d+)-/);
+          var fid = m && m[1];
+          if (fid && sig[fid] && a.textContent.trim() === sig[fid]) matched[fid] = 1;
+        });
+        return Object.keys(matched).length >= 3;
+      } catch (e) { return false; }
+    })()
+    """#
 
     private static func jsStringLiteral(_ value: String) -> String {
         if let data = try? JSONSerialization.data(withJSONObject: [value], options: []),
@@ -792,7 +844,7 @@ struct WebBrowserView: View {
             .sheet(isPresented: $showUserScripts, onDismiss: {
                 if !model.isHome { model.reload() }
             }) {
-                UserScriptManagerView()
+                UserScriptManagerView(currentPageURL: model.isHome ? nil : (model.currentURL ?? URL(string: model.address)))
             }
         }
         .background(Color(.systemBackground))

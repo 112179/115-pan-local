@@ -198,6 +198,37 @@ enum UserScriptMatcher {
             .map { NSRegularExpression.escapedPattern(for: String($0)) }
             .joined(separator: ".*")
     }
+
+    /// 把用户手动输入的网址或域名转成 Tampermonkey 风格的 @match 规则。
+    /// 例如 `https://www.example.com/a/b` / `example.com` → `*://*.example.com/*`；
+    /// 已经包含 `*://` 的规则原样接受。
+    static func websitePattern(from raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.contains("*://") { return text }
+        if text.hasPrefix("*") {
+            let host = text.split(separator: "/").first.map(String.init) ?? text
+            return "*://\(host)/*"
+        }
+        var value = text
+        if !value.contains("://") { value = "https://" + value }
+        if let url = URL(string: value), let host = url.host, !host.isEmpty {
+            let lower = host.lowercased()
+            let isIPLike = lower == "localhost" || lower.allSatisfy { $0.isNumber || $0 == "." || $0 == ":" }
+            if isIPLike { return "*://\(lower)/*" }
+            var base = lower
+            if base.hasPrefix("www.") { base = String(base.dropFirst(4)) }
+            return "*://*.\(base)/*"
+        }
+        if let hostPart = text.split(separator: "/").first.map(String.init), hostPart.contains(".") {
+            let lower = hostPart.lowercased()
+            var base = lower
+            if base.hasPrefix("www.") { base = String(base.dropFirst(4)) }
+            if base.hasPrefix("*.") { return "*://\(base)/*" }
+            return "*://*.\(base)/*"
+        }
+        return nil
+    }
 }
 
 // MARK: - 脚本存储
@@ -251,14 +282,29 @@ final class WebUserScriptsStore: ObservableObject {
     @discardableResult
     func restoreBuiltinShub() -> Bool {
         guard let code = WebUserScriptsBuiltin.shubCode(),
-              let parsed = UserScriptParser.parse(code, builtin: true) else { return false }
+              var parsed = UserScriptParser.parse(code, builtin: true) else { return false }
         if let index = scripts.firstIndex(where: { $0.builtin && $0.name == parsed.name }) {
+            parsed.id = scripts[index].id
+            parsed.enabled = scripts[index].enabled
             scripts[index] = parsed
         } else {
             scripts.append(parsed)
         }
         save()
         return true
+    }
+
+    func update(_ script: WebUserScript) {
+        guard let index = scripts.firstIndex(where: { $0.id == script.id }) else { return }
+        scripts[index] = script
+        save()
+    }
+
+    func addMatch(_ pattern: String, to script: WebUserScript) {
+        guard let index = scripts.firstIndex(where: { $0.id == script.id }) else { return }
+        guard !scripts[index].matches.contains(pattern) else { return }
+        scripts[index].matches.append(pattern)
+        save()
     }
 
     @discardableResult
@@ -305,14 +351,20 @@ final class WebUserScriptsStore: ObservableObject {
 // MARK: - 油猴脚本管理页
 
 struct UserScriptManagerView: View {
+    var currentPageURL: URL? = nil
     @ObservedObject private var store = WebUserScriptsStore.shared
     @Environment(\.dismiss) private var dismiss
     @State private var notice: String?
     @State private var showURLInstall = false
+    @State private var editingScript: WebUserScript?
 
     var body: some View {
         NavigationStack {
             List {
+                if let currentPageURL {
+                    currentPageSection(for: currentPageURL)
+                }
+
                 Section {
                     if store.scripts.isEmpty {
                         Text("还没有安装用户脚本")
@@ -353,11 +405,19 @@ struct UserScriptManagerView: View {
                             Label("恢复内置 98堂-SHub 增强脚本", systemImage: "arrow.clockwise")
                         }
                     }
+                    NavigationLink {
+                        LogViewerView()
+                    } label: {
+                        Label("查看油猴注入日志", systemImage: "doc.text.magnifyingglass")
+                    }
                 } header: {
                     Text("安装")
                 } footer: {
                     Text("脚本需要包含 // ==UserScript== 元数据（@name、@match）。支持基础 GM_getValue / GM_setValue / GM_deleteValue / GM_addStyle；GM 存储按脚本跨站点共享并持久化。")
                 }
+            }
+            .sheet(item: $editingScript) { script in
+                UserScriptEditorView(script: script, currentPageURL: currentPageURL)
             }
             .navigationTitle("油猴脚本")
             .navigationBarTitleDisplayMode(.inline)
@@ -375,6 +435,52 @@ struct UserScriptManagerView: View {
             } message: {
                 Text(notice ?? "")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func currentPageSection(for url: URL) -> some View {
+        let host = url.host ?? url.absoluteString
+        let matched = store.matchingScripts(for: url)
+        let hostPattern = UserScriptMatcher.websitePattern(from: host)
+        Section {
+            LabeledContent("当前网站", value: host)
+            if matched.isEmpty {
+                Text("没有已启用的脚本匹配此网站，可在下面把它加入某个脚本：")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                if store.scripts.contains(where: { $0.enabled && $0.builtin }) {
+                    Text("内置 SHub 脚本会在识别为 98堂/镜像论坛的页面自动运行（不依赖域名列表）；若当前页确实是镜像但脚本未出现，请手动加入该网站。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                if !store.scripts.isEmpty {
+                    Menu {
+                        ForEach(store.scripts) { script in
+                            Button(script.name) {
+                                if let hostPattern {
+                                    store.addMatch(hostPattern, to: script)
+                                    notice = "已把 \(host) 加入脚本「\(script.name)」，返回网页并刷新后生效"
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("手动把当前网站加入脚本", systemImage: "plus.circle")
+                    }
+                } else {
+                    Text("还没有安装任何用户脚本")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("匹配脚本：\(matched.map { $0.name }.joined(separator: "、"))")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+            }
+        } header: {
+            Text("当前网页")
+        } footer: {
+            Text("添加网站后请关闭本页，返回并刷新网页让脚本生效；也可以点脚本右侧的编辑按钮手动输入其它网址/域名。")
         }
     }
 
@@ -409,6 +515,14 @@ struct UserScriptManagerView: View {
                     .foregroundStyle(.tertiary)
             }
             Spacer(minLength: 8)
+            Button {
+                editingScript = script
+            } label: {
+                Image(systemName: "pencil.circle")
+                    .font(.title3)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("编辑脚本")
             Toggle("", isOn: Binding(get: { script.enabled },
                                      set: { store.setEnabled(script, enabled: $0) }))
                 .labelsHidden()
@@ -510,6 +624,225 @@ struct UserScriptURLInstallView: View {
                 self.error = "下载失败：\(error.localizedDescription)"
                 busy = false
             }
+        }
+    }
+}
+
+// MARK: - 编辑脚本 / 手动添加网站
+
+struct UserScriptEditorView: View {
+    let script: WebUserScript
+    var currentPageURL: URL? = nil
+
+    @ObservedObject private var store = WebUserScriptsStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String
+    @State private var version: String
+    @State private var summary: String
+    @State private var matches: [String]
+    @State private var code: String
+    @State private var showAddWebsite = false
+    @State private var websiteInput = ""
+    @State private var showCodeEditor = false
+    @State private var saveError: String?
+
+    init(script: WebUserScript, currentPageURL: URL? = nil) {
+        self.script = script
+        self.currentPageURL = currentPageURL
+        _name = State(initialValue: script.name)
+        _version = State(initialValue: script.version)
+        _summary = State(initialValue: script.summary)
+        _matches = State(initialValue: script.matches)
+        _code = State(initialValue: script.code)
+    }
+
+    private var currentHost: String? {
+        guard let currentPageURL else { return nil }
+        if let host = currentPageURL.host, !host.isEmpty { return host }
+        return currentPageURL.absoluteString
+    }
+
+    private var currentHostAlreadyMatched: Bool {
+        guard let currentPageURL else { return true }
+        return UserScriptMatcher.matches(url: currentPageURL, patterns: matches, excludes: [])
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("基本信息") {
+                    TextField("名称", text: $name)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("版本", text: $version)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("说明", text: $summary)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                Section {
+                    if matches.isEmpty {
+                        Text("还没有生效网站，脚本不会运行")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                    ForEach(matches, id: \.self) { pattern in
+                        HStack(spacing: 8) {
+                            Image(systemName: "globe")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(pattern)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                            Spacer(minLength: 6)
+                            Button(role: .destructive) {
+                                matches.removeAll { $0 == pattern }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("删除这条网站规则")
+                        }
+                    }
+                    if let host = currentHost, !currentHostAlreadyMatched {
+                        Button {
+                            if let pattern = UserScriptMatcher.websitePattern(from: host) {
+                                addPattern(pattern)
+                            }
+                        } label: {
+                            Label("添加当前网站（\(host)）", systemImage: "plus.circle")
+                        }
+                    }
+                    Button {
+                        websiteInput = ""
+                        showAddWebsite = true
+                    } label: {
+                        Label("手动输入网址 / 域名添加网站", systemImage: "plus.circle")
+                    }
+                } header: {
+                    Text("生效网站（\(matches.count)）")
+                } footer: {
+                    Text("可直接输入网址、域名或 Tampermonkey 规则（如 example.com、https://example.com/path、*://*.example.com/*）；添加后该网站会匹配此脚本。")
+                }
+
+                Section {
+                    Button {
+                        showCodeEditor = true
+                    } label: {
+                        Label("编辑脚本代码", systemImage: "curlybraces")
+                    }
+                    Text("脚本代码 \(code.count) 字符")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("脚本")
+                } footer: {
+                    Text("内置脚本可点右上角「恢复内置」还原适配版本。")
+                }
+
+                if let saveError {
+                    Section {
+                        Text(saveError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle(script.builtin ? "编辑内置脚本" : "编辑用户脚本")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                if script.builtin && script.name.contains("SHub") {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("恢复内置") {
+                            store.restoreBuiltinShub()
+                            dismiss()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                }
+            }
+            .alert("手动添加网站", isPresented: $showAddWebsite) {
+                TextField("example.com 或 https://example.com/path", text: $websiteInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                Button("添加") {
+                    if let pattern = UserScriptMatcher.websitePattern(from: websiteInput) {
+                        addPattern(pattern)
+                        websiteInput = ""
+                    } else {
+                        saveError = "无法识别网址：请输入域名或 http(s) 网址"
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("支持输入域名、完整网址或 *://*.example.com/* 规则")
+            }
+            .sheet(isPresented: $showCodeEditor) {
+                UserScriptCodeEditorView(code: $code)
+            }
+        }
+    }
+
+    private func addPattern(_ pattern: String) {
+        guard !matches.contains(pattern) else { return }
+        matches.append(pattern)
+        saveError = nil
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            saveError = "脚本名称不能为空"
+            return
+        }
+        var cleanedMatches: [String] = []
+        for item in matches {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !cleanedMatches.contains(trimmed) { cleanedMatches.append(trimmed) }
+        }
+        guard !cleanedMatches.isEmpty else {
+            saveError = "至少保留一条生效网站规则"
+            return
+        }
+        var updated = script
+        updated.name = trimmedName
+        updated.version = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.summary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.matches = cleanedMatches
+        updated.code = code
+        store.update(updated)
+        dismiss()
+    }
+}
+
+struct UserScriptCodeEditorView: View {
+    @Binding var code: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            TextEditor(text: $code)
+                .font(.system(.caption, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 6)
+                .navigationTitle("编辑脚本代码")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
+                    }
+                }
         }
     }
 }
