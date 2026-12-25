@@ -80,6 +80,12 @@ struct MainView: View {
             }
             .tabItem { Label("设置", systemImage: "gearshape") }
             .tag(2)
+
+            NavigationStack {
+                WebBrowserView()
+            }
+            .tabItem { Label("网页", systemImage: "safari") }
+            .tag(3)
         }
         .onAppear {
             if deepLink.pendingAdd != nil { selectedTab = 1 }
