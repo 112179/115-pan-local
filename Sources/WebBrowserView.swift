@@ -29,8 +29,10 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
 
     let webView: WKWebView
     private let adRules = WebAdRulesStore.shared
+    private let userScripts = WebUserScriptsStore.shared
     private var progressObservation: NSKeyValueObservation?
     private var pageGeneration = 0
+    private var injectedScriptGeneration = -1
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -203,6 +205,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         pageGeneration += 1
+        injectedScriptGeneration = -1
         isLoading = true
         errorMessage = nil
         detectedLinks = []
@@ -229,6 +232,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         detectLinks()
         applyManualAdRules()
         syncPageIcon()
+        injectUserScriptsIfNeeded()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -325,6 +329,73 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
                 self.currentPageIconURL = nil
             }
         }
+    }
+
+    // MARK: - 油猴用户脚本注入
+
+    private func injectUserScriptsIfNeeded() {
+        guard !isHome, let url = webView.url else { return }
+        guard injectedScriptGeneration != pageGeneration else { return }
+        injectedScriptGeneration = pageGeneration
+        let matched = userScripts.matchingScripts(for: url)
+        guard !matched.isEmpty else { return }
+        let gen = pageGeneration
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for script in matched {
+                guard self.pageGeneration == gen, !self.isHome else { return }
+                let js = Self.wrappedUserScript(script)
+                _ = try? await self.webView.evaluateJavaScript(js)
+            }
+        }
+    }
+
+    private static func jsStringLiteral(_ value: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [value], options: []),
+           let text = String(data: data, encoding: .utf8), text.count >= 2 {
+            return String(text.dropFirst().dropLast())
+        }
+        return "\"\""
+    }
+
+    private static func wrappedUserScript(_ script: WebUserScript) -> String {
+        let id = script.id.uuidString.replacingOccurrences(of: "-", with: "")
+        let nameLiteral = jsStringLiteral(script.name)
+        let versionLiteral = jsStringLiteral(script.version)
+        let shim = """
+        (function(){
+          try {
+            var prefix = "__userscript_\(id)_";
+            var mem = {};
+            window.unsafeWindow = window;
+            window.GM_info = { script: { name: \(nameLiteral), version: \(versionLiteral) } };
+            window.GM_getValue = function(k, d) {
+              try { var raw = localStorage.getItem(prefix + k); return raw === null ? d : JSON.parse(raw); }
+              catch (e) { return (k in mem) ? mem[k] : d; }
+            };
+            window.GM_setValue = function(k, v) {
+              try { localStorage.setItem(prefix + k, JSON.stringify(v)); } catch (e) { mem[k] = v; }
+            };
+            window.GM_deleteValue = function(k) {
+              try { localStorage.removeItem(prefix + k); } catch (e) { delete mem[k]; }
+            };
+            window.GM_listValues = function() {
+              var out = [];
+              try { for (var i = 0; i < localStorage.length; i++) { var key = localStorage.key(i); if (key && key.indexOf(prefix) === 0) out.push(key.slice(prefix.length)); } } catch (e) {}
+              for (var k in mem) { if (out.indexOf(k) < 0) out.push(k); }
+              return out;
+            };
+            window.GM_addStyle = function(css) {
+              var style = document.createElement('style');
+              style.textContent = css;
+              (document.head || document.documentElement).appendChild(style);
+              return style;
+            };
+            window.GM_log = function() { try { console.log.apply(console, arguments); } catch (e) {} };
+          } catch (e) {}
+        })();
+        """
+        return "(function(){\n" + shim + "\ntry {\n" + script.code + "\n} catch (e) { try { console.error('userscript error', e); } catch (_) {} }\n})();\nundefined;"
     }
 
     // MARK: - 页面链接识别（115 分享 / magnet / ed2k）
@@ -620,9 +691,11 @@ private struct WebViewContainer: UIViewRepresentable {
 struct WebBrowserView: View {
     @StateObject private var model = WebBrowserModel()
     @ObservedObject private var favorites = WebFavoritesStore.shared
+    @ObservedObject private var userScripts = WebUserScriptsStore.shared
     @FocusState private var addressFocused: Bool
     @State private var homeQuery = ""
     @State private var favoriteEditor: FavoriteEditorRequest?
+    @State private var showUserScripts = false
     @State private var showTopBar = true
     @State private var topBarHideTask: Task<Void, Never>?
 
@@ -668,6 +741,11 @@ struct WebBrowserView: View {
                     }
                     detectedLinksOverlay
                 }
+            }
+            .sheet(isPresented: $showUserScripts, onDismiss: {
+                if !model.isHome { model.reload() }
+            }) {
+                UserScriptManagerView()
             }
         }
         .background(Color(.systemBackground))
@@ -767,6 +845,19 @@ struct WebBrowserView: View {
                 .padding(.horizontal, 14)
                 .frame(height: 46)
                 .background(Color(.secondarySystemBackground), in: Capsule())
+
+                HStack {
+                    Spacer()
+                    Button {
+                        showUserScripts = true
+                    } label: {
+                        Label("油猴脚本（\(userScripts.scripts.filter { $0.enabled }.count)）",
+                              systemImage: "puzzlepiece.extension")
+                            .font(.footnote.weight(.medium))
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.top, -8)
 
                 VStack(alignment: .leading, spacing: 10) {
                     Text("收藏网址")
@@ -927,6 +1018,12 @@ struct WebBrowserView: View {
                     model.refreshDetectedLinks()
                 } label: {
                     Label("重新识别页面链接", systemImage: "link.badge.plus")
+                }
+                Button {
+                    showUserScripts = true
+                } label: {
+                    Label("油猴脚本（\(userScripts.scripts.filter { $0.enabled }.count)）",
+                          systemImage: "puzzlepiece.extension")
                 }
                 if model.isAdPickerActive {
                     Button {
