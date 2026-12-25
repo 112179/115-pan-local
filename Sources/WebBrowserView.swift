@@ -53,6 +53,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         self.webView = webView
         super.init()
         controller.add(self, name: "adBlock")
+        controller.add(self, name: "userScriptGM")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -280,6 +281,23 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        if message.name == "userScriptGM" {
+            guard let body = message.body as? [String: Any] else { return }
+            let scriptID = body["scriptId"] as? String ?? ""
+            let key = body["key"] as? String ?? ""
+            guard !scriptID.isEmpty, !key.isEmpty else { return }
+            switch body["type"] as? String ?? "" {
+            case "set":
+                WebUserScriptGMStore.shared.set(scriptID: scriptID,
+                                                key: key,
+                                                rawJSON: body["value"] as? String ?? "null")
+            case "delete":
+                WebUserScriptGMStore.shared.remove(scriptID: scriptID, key: key)
+            default:
+                break
+            }
+            return
+        }
         guard message.name == "adBlock" else { return }
         guard let body = message.body as? [String: Any] else { return }
         switch body["type"] as? String ?? "" {
@@ -345,7 +363,12 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
             for script in matched {
                 guard self.pageGeneration == gen, !self.isHome else { return }
                 let js = Self.wrappedUserScript(script)
-                _ = try? await self.webView.evaluateJavaScript(js)
+                do {
+                    _ = try await self.webView.evaluateJavaScript(js)
+                    DebugLog.shared.log("userscript", "注入成功 \(script.name) v\(script.version)")
+                } catch {
+                    DebugLog.shared.log("userscript", "注入失败 \(script.name): \(error.localizedDescription)")
+                }
             }
         }
     }
@@ -360,28 +383,52 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
 
     private static func wrappedUserScript(_ script: WebUserScript) -> String {
         let id = script.id.uuidString.replacingOccurrences(of: "-", with: "")
+        let scriptIDLiteral = jsStringLiteral(script.id.uuidString)
         let nameLiteral = jsStringLiteral(script.name)
         let versionLiteral = jsStringLiteral(script.version)
+        let initialValues = WebUserScriptGMStore.shared.rawValues(for: script.id)
+        let gmLiteral: String
+        if let data = try? JSONSerialization.data(withJSONObject: initialValues),
+           let json = String(data: data, encoding: .utf8) {
+            gmLiteral = json
+        } else {
+            gmLiteral = "{}"
+        }
         let shim = """
         (function(){
           try {
             var prefix = "__userscript_\(id)_";
+            var scriptID = \(scriptIDLiteral);
             var mem = {};
+            var initial = \(gmLiteral);
+            window.__gmInitial = initial;
             window.unsafeWindow = window;
             window.GM_info = { script: { name: \(nameLiteral), version: \(versionLiteral) } };
             window.GM_getValue = function(k, d) {
+              try {
+                if (Object.prototype.hasOwnProperty.call(initial, k)) return JSON.parse(initial[k]);
+              } catch (e) {}
               try { var raw = localStorage.getItem(prefix + k); return raw === null ? d : JSON.parse(raw); }
               catch (e) { return (k in mem) ? mem[k] : d; }
             };
             window.GM_setValue = function(k, v) {
-              try { localStorage.setItem(prefix + k, JSON.stringify(v)); } catch (e) { mem[k] = v; }
+              var raw;
+              try { raw = JSON.stringify(v); if (raw === undefined) raw = "null"; } catch (e) { raw = "null"; }
+              try { localStorage.setItem(prefix + k, raw); } catch (e) {}
+              try { initial[k] = raw; } catch (e) {}
+              try { mem[k] = v; } catch (e) {}
+              try { window.webkit.messageHandlers.userScriptGM.postMessage({ type: "set", scriptId: scriptID, key: k, value: raw }); } catch (e) {}
             };
             window.GM_deleteValue = function(k) {
-              try { localStorage.removeItem(prefix + k); } catch (e) { delete mem[k]; }
+              try { localStorage.removeItem(prefix + k); } catch (e) {}
+              try { delete initial[k]; } catch (e) {}
+              try { delete mem[k]; } catch (e) {}
+              try { window.webkit.messageHandlers.userScriptGM.postMessage({ type: "delete", scriptId: scriptID, key: k }); } catch (e) {}
             };
             window.GM_listValues = function() {
               var out = [];
-              try { for (var i = 0; i < localStorage.length; i++) { var key = localStorage.key(i); if (key && key.indexOf(prefix) === 0) out.push(key.slice(prefix.length)); } } catch (e) {}
+              try { out = Object.keys(initial).slice(); } catch (e) {}
+              try { for (var i = 0; i < localStorage.length; i++) { var key = localStorage.key(i); if (key && key.indexOf(prefix) === 0) { var kk = key.slice(prefix.length); if (out.indexOf(kk) < 0) out.push(kk); } } } catch (e) {}
               for (var k in mem) { if (out.indexOf(k) < 0) out.push(k); }
               return out;
             };

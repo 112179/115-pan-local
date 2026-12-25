@@ -44,6 +44,52 @@ enum UserScriptInstallError: LocalizedError {
     }
 }
 
+/// GM_getValue/GM_setValue 的跨站点持久化存储（按脚本 UUID，值与油猴一样跨站点共享）。
+@MainActor
+final class WebUserScriptGMStore {
+    static let shared = WebUserScriptGMStore()
+
+    private let defaults = UserDefaults.standard
+    private let storageKey = "webBrowser.userScriptGM"
+    private var map: [String: [String: String]] = [:]
+
+    private init() {
+        if let data = defaults.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([String: [String: String]].self, from: data) {
+            map = decoded
+        }
+    }
+
+    func rawValues(for scriptID: UUID) -> [String: String] {
+        map[scriptID.uuidString] ?? [:]
+    }
+
+    func set(scriptID: String, key: String, rawJSON: String) {
+        guard !scriptID.isEmpty, !key.isEmpty else { return }
+        map[scriptID, default: [:]][key] = rawJSON
+        persist()
+    }
+
+    func remove(scriptID: String, key: String) {
+        guard !scriptID.isEmpty, !key.isEmpty else { return }
+        map[scriptID]?.removeValue(forKey: key)
+        if map[scriptID]?.isEmpty == true { map.removeValue(forKey: scriptID) }
+        persist()
+    }
+
+    func removeAll(scriptID: String) {
+        guard !scriptID.isEmpty else { return }
+        map.removeValue(forKey: scriptID)
+        persist()
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(map) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+}
+
 // MARK: - 脚本元数据解析
 
 enum UserScriptParser {
@@ -190,7 +236,10 @@ final class WebUserScriptsStore: ObservableObject {
         guard !defaults.bool(forKey: seededKey) else { return }
         defaults.set(true, forKey: seededKey)
         guard let code = WebUserScriptsBuiltin.shubCode(),
-              let parsed = UserScriptParser.parse(code, builtin: true) else { return }
+              let parsed = UserScriptParser.parse(code, builtin: true) else {
+            DebugLog.shared.log("userscript", "内置 SHub 脚本解析失败")
+            return
+        }
         if let index = scripts.firstIndex(where: { $0.builtin && $0.name == parsed.name }) {
             scripts[index] = parsed
         } else {
@@ -240,7 +289,9 @@ final class WebUserScriptsStore: ObservableObject {
     }
 
     func remove(at offsets: IndexSet) {
+        let removed = offsets.map { scripts[$0].id.uuidString }
         scripts.remove(atOffsets: offsets)
+        for id in removed { WebUserScriptGMStore.shared.removeAll(scriptID: id) }
         save()
     }
 
@@ -305,7 +356,7 @@ struct UserScriptManagerView: View {
                 } header: {
                     Text("安装")
                 } footer: {
-                    Text("脚本需要包含 // ==UserScript== 元数据（@name、@match）。支持基础 GM_getValue / GM_setValue / GM_deleteValue / GM_addStyle。")
+                    Text("脚本需要包含 // ==UserScript== 元数据（@name、@match）。支持基础 GM_getValue / GM_setValue / GM_deleteValue / GM_addStyle；GM 存储按脚本跨站点共享并持久化。")
                 }
             }
             .navigationTitle("油猴脚本")
