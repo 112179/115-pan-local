@@ -9,8 +9,8 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "1.8.9"
-    CURRENT_PROJECT_VERSION: "34"
+    MARKETING_VERSION: "1.9.0"
+    CURRENT_PROJECT_VERSION: "35"
     SWIFT_VERSION: "5.9"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
 
@@ -52,6 +52,10 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         ITSAppUsesNonExemptEncryption: false
+        CFBundleURLTypes:
+          - CFBundleURLName: com.minis.pan115local
+            CFBundleURLSchemes:
+              - pan115local
 
     settings:
       base:

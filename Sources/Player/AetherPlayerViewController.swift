@@ -66,6 +66,10 @@ final class AetherPlayerViewController: UIViewController {
     /// 首段切片时长（秒），越短起播 / 拖动响应越快，引擎内部夹到 1...4
     var vodSegmentSeconds: Double = 2.0
     var hardwareDecode: Bool = true
+    /// 字幕字号缩放（1.0 = 标准 19pt；持久化在 LocalPlayerView）
+    var subtitleScale: CGFloat = 1.0 {
+        didSet { subtitleOverlay.fontScale = subtitleScale }
+    }
     private(set) var loadedURL: URL?
 
     private var engine: AetherEngine? { PlaybackEngine.shared }
@@ -92,6 +96,7 @@ final class AetherPlayerViewController: UIViewController {
         subtitleOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         subtitleOverlay.isUserInteractionEnabled = false
         subtitleOverlay.backgroundColor = .clear
+        subtitleOverlay.fontScale = subtitleScale
         view.addSubview(subtitleOverlay)
 
         if let engine {
@@ -433,6 +438,14 @@ final class AetherPlayerViewController: UIViewController {
 /// 只维护「当前显示的 cue 集合」，集合不变就不重绘；attributed string 与文本排版结果按 cue 缓存，
 /// 只有 bounds 变化（转屏等）才重新计算。
 final class SubtitleOverlayView: UIView {
+    var fontScale: CGFloat = 1.0 {
+        didSet {
+            guard abs(fontScale - oldValue) > 0.001 else { return }
+            textCache.removeAll()
+            layoutCache.removeAll()
+            setNeedsDisplay()
+        }
+    }
     var cues: [SubtitleCue] = [] {
         didSet {
             sortedCues = cues.sorted { $0.startTime < $1.startTime }
@@ -542,7 +555,7 @@ final class SubtitleOverlayView: UIView {
     }
 
     private func attributed(from runs: [SubtitleTextRun]) -> NSAttributedString {
-        let base = UIFont.systemFont(ofSize: 19, weight: .semibold)
+        let base = UIFont.systemFont(ofSize: 19 * fontScale, weight: .semibold)
         let result = NSMutableAttributedString()
         for run in runs {
             var traits: UIFontDescriptor.SymbolicTraits = []

@@ -17,6 +17,7 @@ extension DirectTask: TaskRecord {
 struct TasksView: View {
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var deepLinkRouter = DeepLinkRouter.shared
 
     /// 每页条数：与 API115.tasks(page:stat:) 请求里的 page_size 保持一致（那里写死 50）
     static let pageSize = 50
@@ -83,6 +84,12 @@ struct TasksView: View {
         var result: OpResult = .skipped
         var vanished: [String] = []
         var authoritative = false
+    }
+
+    private func consumePendingDeepLink(_ request: DeepLinkRouter.PendingAdd? = nil) {
+        guard let pending = request ?? deepLinkRouter.pendingAdd else { return }
+        deepLinkRouter.consume(pending)
+        addRequest = AddTaskRequest(seed: pending.seed)
     }
 
     /// 新建云下载的请求：item 驱动 sheet，把预填内容随请求一起带过去，避免「先设 seed 再布尔置真」的时序问题
@@ -274,8 +281,12 @@ struct TasksView: View {
                 observedTimes = TaskCompletionStore.all(account: accountKey, fallbackAccounts: legacyAccountKeys)
                 timesLoaded = true
             }
+            consumePendingDeepLink()
         }
         .onDisappear { visible = false }
+        .onChange(of: deepLinkRouter.pendingAdd) { _, request in
+            consumePendingDeepLink(request)
+        }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active, visible, auth.isLoggedIn else { return }
             Task { await foregroundRefresh() }

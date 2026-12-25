@@ -32,6 +32,11 @@ final class LocalSession: PlayerDelegate {
 
     @ObservationIgnored weak var player: AetherPlayerViewController?
     @ObservationIgnored var scrubbing = false
+    /// 自动跳过片尾：距结尾还有这么多秒时跳到结尾（0 = 关闭）
+    @ObservationIgnored var skipOutroSeconds: Double = 0
+    @ObservationIgnored private var didSkipOutro = false
+    /// 本次播放是否已触发过跳过片尾（驱动播放页 HUD 提示）
+    var outroSkipped = false
 
     func playbackReady(_ player: AetherPlayerViewController) {
         if !ready { ready = true }
@@ -56,6 +61,16 @@ final class LocalSession: PlayerDelegate {
         if stageText != snapshot.stageText { stageText = snapshot.stageText }
         let speed = snapshot.speedBytes.isFinite ? max(0, snapshot.speedBytes) : 0
         if abs(speedBytes - speed) > 1 { speedBytes = speed }
+        // 自动跳过片尾：只触发一次，跳过去后由引擎走到结束触发自动连播/完成
+        if !didSkipOutro, !scrubbing, skipOutroSeconds > 0,
+           snapshot.duration.isFinite, snapshot.position.isFinite,
+           snapshot.duration > skipOutroSeconds + 2,
+           snapshot.position > 0,
+           snapshot.position >= snapshot.duration - skipOutroSeconds {
+            didSkipOutro = true
+            outroSkipped = true
+            player.seek(to: max(0, snapshot.duration - 0.25))
+        }
     }
 
     func playback(_ player: AetherPlayerViewController, tracks: [MPVTrack]) {
@@ -79,6 +94,7 @@ struct PlayerSurfaceView: UIViewControllerRepresentable {
     let promptStart: Bool
     let vodSegmentSeconds: Double
     let hardware: Bool
+    let subtitleScale: CGFloat
 
     func makeUIViewController(context: Context) -> AetherPlayerViewController {
         let controller = AetherPlayerViewController()
@@ -87,6 +103,7 @@ struct PlayerSurfaceView: UIViewControllerRepresentable {
         controller.promptStart = promptStart
         controller.vodSegmentSeconds = vodSegmentSeconds
         controller.hardwareDecode = hardware
+        controller.subtitleScale = subtitleScale
         controller.playUrl = url
         session.player = controller
         return controller
@@ -97,6 +114,7 @@ struct PlayerSurfaceView: UIViewControllerRepresentable {
         controller.promptStart = promptStart
         controller.vodSegmentSeconds = vodSegmentSeconds
         controller.hardwareDecode = hardware
+        controller.subtitleScale = subtitleScale
         if controller.loadedURL != url {
             controller.userAgent = userAgent
             controller.load(url)
@@ -154,6 +172,9 @@ struct LocalPlayerView: View {
     @AppStorage("player.promptStart") private var promptStart = true
     @AppStorage("player.vodSegment") private var vodSegment = 2.0
     @AppStorage("player.hardware") private var hardware = true
+    @AppStorage("player.subtitleScale") private var subtitleScale = 1.0
+    @AppStorage("player.skipIntro") private var skipIntroSeconds = 0
+    @AppStorage("player.skipOutro") private var skipOutroSeconds = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -165,7 +186,8 @@ struct LocalPlayerView: View {
                         userAgent: API115.userAgent,
                         promptStart: promptStart,
                         vodSegmentSeconds: vodSegment,
-                        hardware: hardware)
+                        hardware: hardware,
+                        subtitleScale: subtitleScale)
                     .ignoresSafeArea()
 
                 gestures(size: geo.size)
@@ -234,6 +256,7 @@ struct LocalPlayerView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             PlayerOrientation.allowAll()
             speed = savedSpeed
+            session.skipOutroSeconds = Double(skipOutroSeconds)
             // 睡眠定时到点：暂停播放（随后 session.paused 变化会触发一次保存进度）
             let playerSession = session
             sleepTimer.onFire = { [weak playerSession] in
@@ -274,6 +297,12 @@ struct LocalPlayerView: View {
             session.player?.setPaused(true)
             savePosition()
             showHUD("🌙 睡眠定时已到，已暂停播放")
+        }
+        .onChange(of: skipOutroSeconds) { _, value in
+            session.skipOutroSeconds = Double(value)
+        }
+        .onChange(of: session.outroSkipped) { _, skipped in
+            if skipped { showHUD("已跳过片尾") }
         }
         .task { await saveLoop() }
         .onDisappear {
@@ -519,10 +548,19 @@ struct LocalPlayerView: View {
     /// 续播：位置来自 PlaybackHistoryStore（历史记录与旧版 local.pos.<pickcode> 取较大值，已看完返回 0）
     private func resumeIfNeeded() {
         let saved = PlaybackHistoryStore.shared.resumePosition(for: pickcode)
-        guard resumeEnabled, saved > 10, session.duration > saved + 20 else { return }
-        resumeSeekTarget = saved
-        session.player?.seek(to: saved)
-        showHUD("从 \(PlayerTime.text(saved)) 继续播放")
+        if resumeEnabled, saved > 10, session.duration > saved + 20 {
+            resumeSeekTarget = saved
+            session.player?.seek(to: saved)
+            showHUD("从 \(PlayerTime.text(saved)) 继续播放")
+            return
+        }
+        // 没有可续播的进度时，按设置自动跳过片头（续播优先，不重复跳片头）
+        if skipIntroSeconds > 0, session.duration > Double(skipIntroSeconds) + 5 {
+            let target = Double(skipIntroSeconds)
+            resumeSeekTarget = target
+            session.player?.seek(to: target)
+            showHUD("已跳过片头 \(skipIntroSeconds) 秒")
+        }
     }
 
     /// 保存播放进度：同时写本地播放历史与旧版 `local.pos.<pickcode>`。
@@ -792,6 +830,9 @@ struct TrackPickerSheet: View {
     let sleepTimer: SleepTimerController
     @Environment(\.dismiss) private var dismiss
 
+    @AppStorage("player.subtitleScale") private var subtitleScale = 1.0
+    @AppStorage("player.skipIntro") private var skipIntroSeconds = 0
+    @AppStorage("player.skipOutro") private var skipOutroSeconds = 0
     @State private var detent: PresentationDetent = .large
 
     private var audioTracks: [MPVTrack] {
@@ -845,6 +886,13 @@ struct TrackPickerSheet: View {
                         Text("这个视频没有内嵌字幕")
                             .foregroundStyle(.secondary)
                     }
+
+                    Picker("字幕字号", selection: $subtitleScale) {
+                        Text("小").tag(0.85)
+                        Text("标准").tag(1.0)
+                        Text("大").tag(1.2)
+                        Text("特大").tag(1.4)
+                    }
                 }
 
                 Section("画面") {
@@ -855,6 +903,23 @@ struct TrackPickerSheet: View {
                         Label(PlayerOrientation.isLandscape ? "切换到竖屏" : "切换到横屏",
                               systemImage: "arrow.up.left.and.arrow.down.right")
                     }
+                }
+
+                Section {
+                    Picker("跳过片头", selection: $skipIntroSeconds) {
+                        ForEach([0, 15, 30, 45, 60, 90], id: \.self) { seconds in
+                            Text(seconds == 0 ? "关闭" : "\(seconds) 秒").tag(seconds)
+                        }
+                    }
+                    Picker("跳过片尾", selection: $skipOutroSeconds) {
+                        ForEach([0, 15, 30, 45, 60, 90], id: \.self) { seconds in
+                            Text(seconds == 0 ? "关闭" : "\(seconds) 秒").tag(seconds)
+                        }
+                    }
+                } header: {
+                    Text("跳过片头 / 片尾")
+                } footer: {
+                    Text("从片头开始时自动跳到片头秒数；播到距离结尾该秒数时直接跳到结尾。续播和手动拖动不受影响。")
                 }
 
                 Section {

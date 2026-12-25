@@ -5,9 +5,9 @@
 	<key>CFBundleDisplayName</key>
 	<string>115 云下载 Local</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.8.9</string>
+	<string>1.9.0</string>
 	<key>CFBundleVersion</key>
-	<string>34</string>
+	<string>35</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleLocalizations</key>
@@ -24,5 +24,16 @@
 	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.minis.pan115local</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>pan115local</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

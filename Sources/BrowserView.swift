@@ -156,10 +156,26 @@ struct BrowserList: View {
 
     @State private var renameTarget: DirectFile?
     @State private var renameText = ""
-    @State private var moveTarget: DirectFile?
     @State private var deleteTarget: DirectFile?
     @State private var showNewFolder = false
     @State private var newFolderName = ""
+
+    // 多选批量操作
+    @State private var selectionMode = false
+    @State private var selectedItems: [String: DirectFile] = [:]
+    @State private var batchDeleteConfirm = false
+    @State private var destinationRequest: DestinationRequest?
+    @ObservedObject private var driveFavorites = DriveFavoritesStore.shared
+
+    private enum DestinationKind: String {
+        case move, copy
+    }
+
+    private struct DestinationRequest: Identifiable {
+        let id = UUID()
+        let kind: DestinationKind
+        let items: [DirectFile]
+    }
 
     /// 容器里单页收敛到 150，降低首次 JSON 解析 + SwiftUI 行 diff 的主线程尖峰（仍可「加载更多」）
     private let pageSize = RuntimeEnvironment.isContainer ? 150 : 500
@@ -180,9 +196,9 @@ struct BrowserList: View {
     // 播放历史 / 失败提示宿主、全屏播放页、动作面板、重命名、新建文件夹、删除、移动文件夹
     private var presentationChain: some View {
         deletePresentedList
-            .sheet(isPresented: movePresented) {
-                FolderPicker { cid, _ in
-                    commitMove(to: cid)
+            .sheet(isPresented: destinationPresented) {
+                FolderPicker { destination, _ in
+                    commitDestination(to: destination)
                 }
                 .environmentObject(auth)
             }
@@ -193,6 +209,7 @@ struct BrowserList: View {
     private var listContent: some View {
         List {
             errorSection
+            driveFavoritesSlot
             continueWatchingSlot
             loadingSection
             itemsSection
@@ -215,6 +232,58 @@ struct BrowserList: View {
     private var continueWatchingSlot: some View {
         if showsContinueWatching {
             continueWatchingSection
+        }
+    }
+
+    @ViewBuilder
+    private var driveFavoritesSlot: some View {
+        if showsDriveFavorites { driveFavoritesSection }
+    }
+
+    private var showsDriveFavorites: Bool {
+        cid == "0" && !searchActive && !selectionMode && !driveFavorites.items.isEmpty
+    }
+
+    private var driveFavoritesSection: some View {
+        Section {
+            ForEach(driveFavorites.items) { favorite in
+                favoriteRow(favorite)
+            }
+        } header: {
+            Text("收藏")
+        } footer: {
+            Text("长按可取消收藏。")
+        }
+    }
+
+    @ViewBuilder
+    private func favoriteRow(_ favorite: DriveFavorite) -> some View {
+        if favorite.isDir {
+            NavigationLink(value: DirRoute(id: favorite.id, name: favorite.name)) {
+                FolderRow(name: favorite.name)
+            }
+            .contextMenu {
+                Button(role: .destructive) {
+                    driveFavorites.remove(ids: [favorite.id])
+                } label: {
+                    Label("取消收藏", systemImage: "star.slash")
+                }
+            }
+        } else {
+            let item = favorite.directFile
+            Button {
+                handleTap(item)
+            } label: {
+                FileRow(item: item)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button(role: .destructive) {
+                    driveFavorites.remove(ids: [favorite.id])
+                } label: {
+                    Label("取消收藏", systemImage: "star.slash")
+                }
+            }
         }
     }
 
@@ -390,10 +459,21 @@ struct BrowserList: View {
     private var toolbarList: some View {
         accountObservedList
             .toolbar {
+                selectionToolbarItem
                 newFolderToolbarItem
                 sortToolbarItem
                 filterToolbarItem
             }
+    }
+
+    private var selectionToolbarItem: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            if selectionMode || !visibleItems.isEmpty {
+                Button(selectionMode ? "完成" : "多选") {
+                    toggleSelectionMode()
+                }
+            }
+        }
     }
 
     private var newFolderToolbarItem: some ToolbarContent {
@@ -452,6 +532,9 @@ struct BrowserList: View {
             .refreshable {
                 await refreshList()
             }
+            .safeAreaInset(edge: .bottom) {
+                if selectionMode { batchBar }
+            }
             .task(id: reloadToken) {
                 await reloadForCurrentContext()
             }
@@ -494,7 +577,7 @@ struct BrowserList: View {
             // 切换账号：清空播放列表状态并重新同步「自动下一集」开关
             .onChange(of: accountKey) { _, _ in
                 playlistBridge.reset()
-                playlistBridge.refreshAutoAdvance()
+                playlistBridge.refreshPlayMode()
             }
             .onAppear {
                 // 每次回到云盘页面都同步当前账号的播放历史（仅读本地 UserDefaults）
@@ -618,6 +701,14 @@ struct BrowserList: View {
             } message: {
                 Text(deleteTarget?.name ?? "")
             }
+            .confirmationDialog("删除选中的 \(selectedItems.count) 个项目？",
+                                isPresented: $batchDeleteConfirm,
+                                titleVisibility: .visible) {
+                Button("删除 \(selectedItems.count) 个项目", role: .destructive) { commitBatchDelete() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("删除后不可撤销（可在 115 回收站找回）。")
+            }
     }
 
     // MARK: presentation 用的 Bool 绑定（原来内联在 body 里的 Binding(get:set:)）
@@ -637,9 +728,9 @@ struct BrowserList: View {
                 set: { newValue in if !newValue { deleteTarget = nil } })
     }
 
-    private var movePresented: Binding<Bool> {
-        Binding(get: { moveTarget != nil },
-                set: { newValue in if !newValue { moveTarget = nil } })
+    private var destinationPresented: Binding<Bool> {
+        Binding(get: { destinationRequest != nil },
+                set: { newValue in if !newValue { destinationRequest = nil } })
     }
 
     // MARK: - 派生状态
@@ -766,6 +857,10 @@ struct BrowserList: View {
         searchingMore = false
         query = ""
         error = nil
+        selectionMode = false
+        selectedItems.removeAll()
+        batchDeleteConfirm = false
+        destinationRequest = nil
         if newAccount.isEmpty {
             DirectoryCache.shared.removeAll()
         } else {
@@ -779,6 +874,7 @@ struct BrowserList: View {
             resetForAccountChange("")
             return
         }
+        driveFavorites.reload(account: account)
         // 读取「继续观看」前先同步当前账号的播放历史（仅本地 UserDefaults）
         if cid == "0" { historyStore.reload() }
         // 初载 / 回到目录 / 换账号：优先用短期缓存，缓存过期或未命中才请求服务端
@@ -791,7 +887,14 @@ struct BrowserList: View {
 
     @ViewBuilder
     private func row(for item: DirectFile) -> some View {
-        if item.isDir {
+        if selectionMode {
+            Button {
+                toggleSelection(item)
+            } label: {
+                selectionRow(item)
+            }
+            .buttonStyle(.plain)
+        } else if item.isDir {
             NavigationLink(value: DirRoute(id: item.id, name: item.name)) {
                 FolderRow(name: item.name)
             }
@@ -807,6 +910,20 @@ struct BrowserList: View {
         }
     }
 
+    private func selectionRow(_ item: DirectFile) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: selectedItems[item.id] != nil ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 20))
+                .foregroundStyle(selectedItems[item.id] != nil ? Color.accentColor : Color.secondary)
+            if item.isDir {
+                FolderRow(name: item.name)
+            } else {
+                FileRow(item: item)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
     @ViewBuilder
     private func menu(for item: DirectFile) -> some View {
         Button {
@@ -816,7 +933,7 @@ struct BrowserList: View {
             Label("重命名", systemImage: "pencil")
         }
         Button {
-            moveTarget = item
+            destinationRequest = DestinationRequest(kind: .move, items: [item])
         } label: {
             Label("移动到…", systemImage: "folder")
         }
@@ -1072,6 +1189,7 @@ struct BrowserList: View {
             do {
                 try await auth.api.delete(id: target.id)
                 guard accountKey == account else { return }
+                driveFavorites.remove(ids: [target.id])
                 // 当前目录 + 被删文件夹自己的子目录缓存
                 invalidateCache([cid, target.id])
                 await load(reset: true, bypassCache: true)
@@ -1082,22 +1200,145 @@ struct BrowserList: View {
         }
     }
 
-    private func commitMove(to destination: String) {
-        guard let target = moveTarget else { return }
-        moveTarget = nil
+    private func commitDestination(to destination: String) {
+        guard let request = destinationRequest else { return }
+        destinationRequest = nil
+        let ids = request.items.map(\.id)
+        guard !ids.isEmpty else { return }
+        let single = request.items.first
         let account = accountKey
         Task {
             do {
-                try await auth.api.move(id: target.id, to: destination)
+                if request.kind == .move {
+                    if ids.count == 1, let single {
+                        try await auth.api.move(id: single.id, to: destination)
+                    } else {
+                        try await auth.api.move(ids: ids, to: destination)
+                    }
+                } else {
+                    try await auth.api.copy(ids: ids, to: destination)
+                }
                 guard accountKey == account else { return }
-                // 源目录与目标父目录都受影响；目标父目录不确定时宁可多清（这里两个都清）
-                invalidateCache([cid, destination, target.id])
+                // 源目录与目标父目录都受影响；被移动文件夹自己的子目录缓存一并失效
+                invalidateCache([cid, destination] + ids)
+                selectedItems.removeAll()
+                selectionMode = false
                 await load(reset: true, bypassCache: true)
             } catch {
                 guard accountKey == account else { return }
                 self.error = auth.message(for: error)
             }
         }
+    }
+
+    private func commitBatchDelete() {
+        let items = Array(selectedItems.values)
+        let ids = items.map(\.id)
+        guard !ids.isEmpty else { return }
+        batchDeleteConfirm = false
+        let account = accountKey
+        Task {
+            do {
+                try await auth.api.delete(ids: ids)
+                guard accountKey == account else { return }
+                driveFavorites.remove(ids: Set(ids))
+                invalidateCache([cid] + ids)
+                selectedItems.removeAll()
+                selectionMode = false
+                await load(reset: true, bypassCache: true)
+            } catch {
+                guard accountKey == account else { return }
+                self.error = auth.message(for: error)
+            }
+        }
+    }
+
+    private func toggleSelectionMode() {
+        selectionMode.toggle()
+        if !selectionMode { selectedItems.removeAll() }
+    }
+
+    private func toggleSelection(_ item: DirectFile) {
+        if selectedItems[item.id] != nil {
+            selectedItems.removeValue(forKey: item.id)
+        } else {
+            selectedItems[item.id] = item
+        }
+    }
+
+    private func toggleSelectAllVisible() {
+        let ids = Set(visibleItems.map(\.id))
+        let allSelected = !ids.isEmpty && ids.allSatisfy { selectedItems[$0] != nil }
+        if allSelected {
+            for id in ids { selectedItems.removeValue(forKey: id) }
+        } else {
+            for item in visibleItems { selectedItems[item.id] = item }
+        }
+    }
+
+    private var allSelectedFavorited: Bool {
+        !selectedItems.isEmpty && selectedItems.values.allSatisfy { driveFavorites.isFavorite($0.id) }
+    }
+
+    private func beginBatchDestination(_ kind: DestinationKind) {
+        let items = selectedItems.values.sorted {
+            $0.name.localizedCompare($1.name) == .orderedAscending
+        }
+        guard !items.isEmpty else { return }
+        destinationRequest = DestinationRequest(kind: kind, items: items)
+    }
+
+    private var batchBar: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Text("已选 \(selectedItems.count) 项")
+                    .font(.footnote.weight(.medium))
+                Spacer()
+                Button(selectedItems.count == visibleItems.count && !visibleItems.isEmpty ? "取消全选" : "全选") {
+                    toggleSelectAllVisible()
+                }
+                .font(.footnote)
+                .disabled(visibleItems.isEmpty)
+            }
+            HStack(spacing: 0) {
+                batchActionButton(title: allSelectedFavorited ? "取消收藏" : "收藏",
+                                  icon: allSelectedFavorited ? "star.slash" : "star",
+                                  disabled: selectedItems.isEmpty) {
+                    driveFavorites.toggle(Array(selectedItems.values))
+                    selectedItems.removeAll()
+                    selectionMode = false
+                }
+                batchActionButton(title: "复制", icon: "doc.on.doc", disabled: selectedItems.isEmpty) {
+                    beginBatchDestination(.copy)
+                }
+                batchActionButton(title: "移动", icon: "folder", disabled: selectedItems.isEmpty) {
+                    beginBatchDestination(.move)
+                }
+                batchActionButton(title: "删除", icon: "trash", destructive: true,
+                                  disabled: selectedItems.isEmpty) {
+                    batchDeleteConfirm = true
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private func batchActionButton(title: String, icon: String, destructive: Bool = false,
+                                   disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Image(systemName: icon)
+                    .font(.system(size: 18))
+                Text(title)
+                    .font(.caption2)
+            }
+            .frame(maxWidth: .infinity)
+            .foregroundStyle(destructive ? Color.red : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
     }
 
     /// 点击行：可播放媒体（视频/音频）走原有直链解析播放；其余类型弹出动作面板，不再无条件解析直链。
@@ -1128,7 +1369,7 @@ struct BrowserList: View {
             renameText = item.name
             renameTarget = item
         case .move:
-            moveTarget = item
+            destinationRequest = DestinationRequest(kind: .move, items: [item])
         case .delete:
             deleteTarget = item
         }

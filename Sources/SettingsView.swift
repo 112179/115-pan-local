@@ -21,8 +21,13 @@ struct SettingsView: View {
     @AppStorage("player.promptStart") private var promptStart = true
     @AppStorage("player.vodSegment") private var vodSegment = 2.0
     @AppStorage("player.hardware") private var hardware = true
-    /// 自动连播（默认关闭）：只有开启后，当前目录队列播完才会自动切到下一项
-    @AppStorage("player.autoNext") private var autoNext = false
+    /// 播放模式（关闭 / 顺序 / 列表循环 / 单集循环 / 随机）
+    @AppStorage("player.playMode") private var playModeRaw = PlaybackPlayMode.off.rawValue
+    /// 字幕字号缩放（持久化，播放器和播放选项面板共用）
+    @AppStorage("player.subtitleScale") private var subtitleScale = 1.0
+    /// 自动跳过片头 / 片尾的秒数（0 = 关闭）
+    @AppStorage("player.skipIntro") private var skipIntro = 0
+    @AppStorage("player.skipOutro") private var skipOutro = 0
 
     private var historyStore: PlaybackHistoryStore { .shared }
 
@@ -78,11 +83,15 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("播完自动下一集", isOn: $autoNext)
+                Picker("播完后的行为", selection: $playModeRaw) {
+                    ForEach(PlaybackPlayMode.allCases) { mode in
+                        Text(mode.title).tag(mode.rawValue)
+                    }
+                }
             } header: {
                 Text("播放列表")
             } footer: {
-                Text("默认关闭。开启后，从当前目录加载的视频播完会自动切到列表里的下一个视频；队列只包含点开播放时已加载的视频，不会跨目录、跨搜索范围或越过列表末尾，播到最后一项即停止。")
+                Text("默认关闭。队列只包含点开播放时已加载的视频，不会跨目录、跨搜索范围。顺序播放在列表末尾停止；列表循环会回到第一集；单集循环播完后重播当前集；随机播放每次随机挑另一集。")
             }
 
             Section {
@@ -98,6 +107,29 @@ struct SettingsView: View {
                 Text("播放性能")
             } footer: {
                 Text("快速起播：缓冲到约 1.5 秒且网速足够时立即开始，不等系统自己评估链路。首段切片越短，起播和拖动响应越快，但请求数更多。关闭硬件解码会强制软件解码，仅在遇到花屏时使用，更耗电。以上设置在下一次打开播放页时生效。")
+            }
+
+            Section {
+                Picker("字幕字号", selection: $subtitleScale) {
+                    Text("小").tag(0.85)
+                    Text("标准").tag(1.0)
+                    Text("大").tag(1.2)
+                    Text("特大").tag(1.4)
+                }
+                Picker("跳过片头", selection: $skipIntro) {
+                    ForEach([0, 15, 30, 45, 60, 90], id: \.self) { seconds in
+                        Text(seconds == 0 ? "关闭" : "\(seconds) 秒").tag(seconds)
+                    }
+                }
+                Picker("跳过片尾", selection: $skipOutro) {
+                    ForEach([0, 15, 30, 45, 60, 90], id: \.self) { seconds in
+                        Text(seconds == 0 ? "关闭" : "\(seconds) 秒").tag(seconds)
+                    }
+                }
+            } header: {
+                Text("字幕与跳过")
+            } footer: {
+                Text("从片头开始播放时自动跳到设定的片头秒数；播到距结尾设定秒数时直接跳到结尾（续播和手动拖动不受影响）。")
             }
 
             Section {
@@ -153,6 +185,7 @@ struct SettingsView: View {
             if tests.isEmpty { tests = Cipher115.selfTest() }
             // 设置页显示的历史条数先同步当前账号
             historyStore.reload()
+            PlaybackPreferenceKeys.migrateIfNeeded()
         }
         .confirmationDialog("\(confirmationTitle)",
                             isPresented: Binding(get: { confirmation != nil },

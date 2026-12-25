@@ -665,6 +665,34 @@ struct API115 {
                                ["fid": id])
     }
 
+    /// 115 批量接口用 `fid[0]`, `fid[1]`… 形式传多个文件/目录 ID
+    private func batchFIDParams(_ ids: [String]) -> [String: String] {
+        var params: [String: String] = [:]
+        for (index, id) in ids.enumerated() {
+            params["fid[\(index)]"] = id
+        }
+        return params
+    }
+
+    func move(ids: [String], to cid: String) async throws {
+        guard !ids.isEmpty else { return }
+        var params = batchFIDParams(ids)
+        params["pid"] = cid
+        _ = try await postForm("https://webapi.115.com/files/move", params)
+    }
+
+    func copy(ids: [String], to cid: String) async throws {
+        guard !ids.isEmpty else { return }
+        var params = batchFIDParams(ids)
+        params["pid"] = cid
+        _ = try await postForm("https://webapi.115.com/files/copy", params)
+    }
+
+    func delete(ids: [String]) async throws {
+        guard !ids.isEmpty else { return }
+        _ = try await postForm("https://webapi.115.com/rb/delete", batchFIDParams(ids))
+    }
+
     func mkdir(name: String, pid: String) async throws {
         _ = try await postForm("https://webapi.115.com/files/add",
                                ["cname": name, "pid": pid])

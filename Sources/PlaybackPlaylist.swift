@@ -91,10 +91,61 @@ struct PlaylistQueue: Equatable, Sendable {
 
 // MARK: - 本地开关
 
+/// 播完后的播放模式（持久化到 UserDefaults；兼容旧版 `player.autoNext` 开关）。
+enum PlaybackPlayMode: String, CaseIterable, Identifiable {
+    case off
+    case sequential
+    case repeatAll
+    case repeatOne
+    case shuffle
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "关闭自动连播"
+        case .sequential: return "顺序播放"
+        case .repeatAll: return "列表循环"
+        case .repeatOne: return "单集循环"
+        case .shuffle: return "随机播放"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .off: return "关闭"
+        case .sequential: return "顺序"
+        case .repeatAll: return "列表循环"
+        case .repeatOne: return "单集循环"
+        case .shuffle: return "随机"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .off: return "minus.circle"
+        case .sequential: return "arrow.right.circle"
+        case .repeatAll: return "repeat"
+        case .repeatOne: return "repeat.1"
+        case .shuffle: return "shuffle"
+        }
+    }
+}
+
 /// 播放列表相关的本地偏好键（设置页与播放器共用同一 key）。
 enum PlaybackPreferenceKeys {
-    /// 播完自动下一集。**默认关闭**（未写入时 `bool(forKey:) == false`），避免未经选择连续播放。
+    /// 播放结束后的行为：关闭 / 顺序 / 列表循环 / 单集循环 / 随机。
+    static let playMode = "player.playMode"
+    /// 旧版开关（仅保留用于迁移到 `playMode`，新逻辑不再读写）
     static let autoNext = "player.autoNext"
+
+    /// 旧版只有 `autoNext` 布尔值：为 true 时映射为顺序播放；已存在 `playMode` 时不覆盖。
+    static func migrateIfNeeded(defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: playMode) == nil else { return }
+        if defaults.bool(forKey: autoNext) {
+            defaults.set(PlaybackPlayMode.sequential.rawValue, forKey: playMode)
+        }
+    }
 }
 
 // MARK: - 切集请求
@@ -141,8 +192,8 @@ final class PlaybackPlaylistBridge {
     private(set) var queue: PlaylistQueue = .empty
     /// 当前播放（或正在解析）的 pickcode
     private(set) var currentPickcode: String?
-    /// 播完自动下一集（默认关闭；与设置页共用 `PlaybackPreferenceKeys.autoNext`）
-    private(set) var autoAdvance: Bool = false
+    /// 播放结束后的行为（关闭 / 顺序 / 列表循环 / 单集循环 / 随机）
+    private(set) var playMode: PlaybackPlayMode = .off
     /// 等待父视图处理的切集请求
     private(set) var pendingRequest: PlaylistSwitchRequest?
     /// 最近一次切集失败的原因（切换失败不会中断当前播放）
@@ -152,19 +203,48 @@ final class PlaybackPlaylistBridge {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.autoAdvance = defaults.bool(forKey: PlaybackPreferenceKeys.autoNext)
+        PlaybackPreferenceKeys.migrateIfNeeded(defaults: defaults)
+        if let raw = defaults.string(forKey: PlaybackPreferenceKeys.playMode),
+           let mode = PlaybackPlayMode(rawValue: raw) {
+            self.playMode = mode
+        }
     }
 
     // MARK: 查询
 
     var nextEpisode: PlaylistEpisode? {
-        guard let currentPickcode else { return nil }
-        return queue.next(after: currentPickcode)
+        guard let currentPickcode, let index = queue.index(of: currentPickcode) else { return nil }
+        switch playMode {
+        case .repeatAll:
+            guard !queue.isEmpty else { return nil }
+            if queue.count == 1 { return queue.episodes[0] }
+            return queue.episodes[(index + 1) % queue.count]
+        case .shuffle:
+            return randomEpisode(excluding: currentPickcode)
+        case .repeatOne, .sequential, .off:
+            // 单集循环只影响「播完后」；手动点下一集仍按列表顺序走
+            return queue.next(after: currentPickcode)
+        }
     }
 
     var previousEpisode: PlaylistEpisode? {
-        guard let currentPickcode else { return nil }
-        return queue.previous(before: currentPickcode)
+        guard let currentPickcode, let index = queue.index(of: currentPickcode) else { return nil }
+        switch playMode {
+        case .repeatAll:
+            guard !queue.isEmpty else { return nil }
+            if queue.count == 1 { return queue.episodes[0] }
+            return queue.episodes[(index - 1 + queue.count) % queue.count]
+        case .shuffle:
+            return randomEpisode(excluding: currentPickcode)
+        default:
+            return queue.previous(before: currentPickcode)
+        }
+    }
+
+    private func randomEpisode(excluding pickcode: String?) -> PlaylistEpisode? {
+        guard !queue.isEmpty else { return nil }
+        let candidates = queue.episodes.filter { $0.pickcode != pickcode }
+        return (candidates.isEmpty ? queue.episodes : candidates).randomElement()
     }
 
     var canGoNext: Bool { nextEpisode != nil }
@@ -193,8 +273,8 @@ final class PlaybackPlaylistBridge {
     /// 播放前加载队列。`startingAt: nil` 或队列里没有该 pickcode 时只记录当前条目，
     /// 此时 `canGoNext / canGoPrevious` 都为 false。
     func load(queue: PlaylistQueue, startingAt pickcode: String?) {
-        // 设置页可能刚改过「自动下一集」开关：每次进入播放前重新同步
-        refreshAutoAdvance()
+        // 设置页可能刚改过播放模式：每次进入播放前重新同步
+        refreshPlayMode()
         self.queue = queue
         self.pendingRequest = nil
         self.lastFailure = nil
@@ -233,12 +313,19 @@ final class PlaybackPlaylistBridge {
         request(episode: previousEpisode, source: .manualPrevious)
     }
 
-    /// 播放页在播放结束时调用：只有开关开启且队列里有下一集才会发出切集请求。
-    /// 返回是否真的发出了请求。
+    /// 播放页在播放结束时调用：按当前播放模式决定重复当前集、下一集或随机一集。
+    /// 返回是否真的发出了切集请求。
     @discardableResult
     func notifyPlaybackEnded(pickcode: String) -> Bool {
-        guard autoAdvance else { return false }
+        guard playMode != .off else { return false }
         guard pickcode.isEmpty || pickcode == currentPickcode else { return false }
+        if playMode == .repeatOne {
+            guard let currentPickcode,
+                  let episode = queue.episodes.first(where: { $0.pickcode == currentPickcode }) else {
+                return false
+            }
+            return request(episode: episode, source: .autoNext)
+        }
         return request(episode: nextEpisode, source: .autoNext)
     }
 
@@ -258,17 +345,36 @@ final class PlaybackPlaylistBridge {
         lastFailure = nil
     }
 
-    // MARK: 自动下一集开关
+    // MARK: 播放模式
 
-    func setAutoAdvance(_ enabled: Bool) {
-        autoAdvance = enabled
-        defaults.set(enabled, forKey: PlaybackPreferenceKeys.autoNext)
+    func setPlayMode(_ mode: PlaybackPlayMode) {
+        guard playMode != mode else { return }
+        playMode = mode
+        defaults.set(mode.rawValue, forKey: PlaybackPreferenceKeys.playMode)
+        // 同步旧开关，兼容旧版本/旧逻辑读取
+        defaults.set(mode != .off, forKey: PlaybackPreferenceKeys.autoNext)
     }
 
-    /// 从 UserDefaults 重新同步开关（设置页改动后调用；未写入时为 false）
+    /// 旧接口兼容：true = 顺序播放，false = 关闭
+    var autoAdvance: Bool { playMode != .off }
+
+    func setAutoAdvance(_ enabled: Bool) {
+        setPlayMode(enabled ? .sequential : .off)
+    }
+
+    /// 旧接口兼容：从 `player.autoNext` 同步状态（新逻辑主要用 `refreshPlayMode`）
     func refreshAutoAdvance() {
-        let value = defaults.bool(forKey: PlaybackPreferenceKeys.autoNext)
-        if autoAdvance != value { autoAdvance = value }
+        let enabled = defaults.bool(forKey: PlaybackPreferenceKeys.autoNext)
+        let mode: PlaybackPlayMode = enabled ? (playMode == .off ? .sequential : playMode) : .off
+        if playMode != mode { playMode = mode }
+    }
+
+    /// 从 UserDefaults 重新同步播放模式（设置页改动后调用；未写入时为关闭）
+    func refreshPlayMode() {
+        PlaybackPreferenceKeys.migrateIfNeeded(defaults: defaults)
+        let raw = defaults.string(forKey: PlaybackPreferenceKeys.playMode) ?? ""
+        let value = PlaybackPlayMode(rawValue: raw) ?? .off
+        if playMode != value { playMode = value }
     }
 
     // MARK: 私有
@@ -288,12 +394,12 @@ final class PlaybackPlaylistBridge {
 
 #if canImport(SwiftUI)
 
-/// 「上一集 / 下一集 / 自动下一集」控件，放在播放页控制层里（`LocalPlayerView.controls`）。
+/// 「上一集 / 下一集 / 播放模式」控件，放在播放页控制层里（`LocalPlayerView.controls`）。
 ///
 /// - 只在「从目录队列播放」时出现（`bridge.isPlayingFromQueue`），播放历史单条播放不会显示；
 /// - 上一集 / 下一集只发出 `PlaylistSwitchRequest`，真正的重新解析直链与替换播放目标由 `BrowserList` 负责；
-/// - 「自动下一集」开关默认关闭，直接读写 `PlaybackPreferenceKeys.autoNext`（与设置页共用同一 key）；
-/// - `onInteraction` 在用户点按钮 / 拨开关时回调，播放页用它重置自动隐藏计时器，避免操作中途控制层消失。
+/// - 播放模式（关闭 / 顺序 / 列表循环 / 单集循环 / 随机）持久化到 `player.playMode`（与设置页共用同一 key）；
+/// - `onInteraction` 在用户点按钮 / 选模式时回调，播放页用它重置自动隐藏计时器，避免操作中途控制层消失。
 struct PlaylistTransportControls: View {
     var bridge: PlaybackPlaylistBridge
     var onInteraction: (() -> Void)? = nil
@@ -336,18 +442,30 @@ struct PlaylistTransportControls: View {
             .foregroundStyle(.white)
 
             if bridge.isPlayingFromQueue {
-                Toggle(isOn: Binding(get: { bridge.autoAdvance },
-                                     set: { value in
-                                         onInteraction?()
-                                         bridge.setAutoAdvance(value)
-                                     })) {
-                    Text("自动下一集")
-                        .font(.caption2)
+                Menu {
+                    ForEach(PlaybackPlayMode.allCases) { mode in
+                        Button {
+                            onInteraction?()
+                            bridge.setPlayMode(mode)
+                        } label: {
+                            Label(mode.title,
+                                  systemImage: mode == bridge.playMode ? "checkmark" : mode.icon)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: bridge.playMode.icon)
+                        Text(bridge.playMode.shortTitle)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.white.opacity(0.16), in: Capsule())
+                    .foregroundStyle(.white.opacity(0.95))
                 }
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .foregroundStyle(.white.opacity(0.9))
-                .accessibilityLabel("播完自动下一集")
+                .accessibilityLabel("播放模式")
             }
 
             if let failure = bridge.lastFailure {
