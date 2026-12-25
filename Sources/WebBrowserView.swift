@@ -2,63 +2,8 @@ import SwiftUI
 import WebKit
 import UIKit
 
-// MARK: - 收藏网址模型与存储
-
-struct WebFavorite: Codable, Identifiable, Hashable, Sendable {
-    let id: UUID
-    var name: String
-    var url: String
-
-    init(id: UUID = UUID(), name: String, url: String) {
-        self.id = id
-        self.name = name
-        self.url = url
-    }
-}
-
 @MainActor
-final class WebFavoritesStore: ObservableObject {
-    static let shared = WebFavoritesStore()
-
-    @Published private(set) var items: [WebFavorite] = []
-    private let defaults = UserDefaults.standard
-    private let storageKey = "webBrowser.favorites"
-
-    private init() {
-        if let data = defaults.data(forKey: storageKey),
-           let list = try? JSONDecoder().decode([WebFavorite].self, from: data) {
-            items = list
-        }
-    }
-
-    func add(name: String, url: String) {
-        items.append(WebFavorite(name: name, url: url))
-        persist()
-    }
-
-    func update(_ favorite: WebFavorite, name: String, url: String) {
-        guard let index = items.firstIndex(where: { $0.id == favorite.id }) else { return }
-        items[index].name = name
-        items[index].url = url
-        persist()
-    }
-
-    func remove(_ favorite: WebFavorite) {
-        items.removeAll { $0.id == favorite.id }
-        persist()
-    }
-
-    private func persist() {
-        if let data = try? JSONEncoder().encode(items) {
-            defaults.set(data, forKey: storageKey)
-        }
-    }
-}
-
-// MARK: - 浏览器模型
-
-@MainActor
-final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     @Published var address: String = ""
     @Published var title: String = ""
     @Published var currentURL: URL?
@@ -72,11 +17,18 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     @Published var detectedLinks: [String] = []
     /// 点击页面里的磁力 / ed2k 链接时，先拦下来交给「新建云下载」
     @Published var pendingLinkToAdd: String?
+    /// 当前网页自动识别到的图标
+    @Published var currentPageIconURL: String?
+    /// 手动屏蔽广告选点模式是否开启
+    @Published var isAdPickerActive = false
+    /// 当前站点保存的手动屏蔽规则数量
+    @Published var manualAdRuleCount = 0
 
     /// 地址栏正在输入时，不让页面跳转回写地址，避免打断输入
     var addressEditing = false
 
     let webView: WKWebView
+    private let adRules = WebAdRulesStore.shared
     private var progressObservation: NSKeyValueObservation?
     private var pageGeneration = 0
 
@@ -85,12 +37,26 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let controller = WKUserContentController()
+        controller.addUserScript(WKUserScript(source: Self.viewportFixScript,
+                                              injectionTime: .atDocumentStart,
+                                              forMainFrameOnly: false))
+        controller.addUserScript(WKUserScript(source: Self.adBlockScript,
+                                              injectionTime: .atDocumentStart,
+                                              forMainFrameOnly: false))
+        config.userContentController = controller
+
         let webView = WKWebView(frame: .zero, configuration: config)
         self.webView = webView
         super.init()
+        controller.add(self, name: "adBlock")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
+        // 固定网页大小：禁止捏合缩放
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
+        webView.pageZoom = 1.0
         webView.customUserAgent = API115.userAgent
         webView.backgroundColor = .systemBackground
         webView.scrollView.backgroundColor = .systemBackground
@@ -104,7 +70,6 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
 
     // MARK: 地址解析 / 导航
 
-    /// 输入网址或搜索词：http(s) 链接或带点的域名直接打开，其余用百度搜索
     private static func resolvedURL(from raw: String) -> URL? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -130,6 +95,9 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         addressEditing = false
         errorMessage = nil
         detectedLinks = []
+        currentPageIconURL = nil
+        isAdPickerActive = false
+        manualAdRuleCount = 0
         isHome = false
         webView.load(URLRequest(url: url))
     }
@@ -143,6 +111,9 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         isLoading = false
         errorMessage = nil
         detectedLinks = []
+        currentPageIconURL = nil
+        isAdPickerActive = false
+        manualAdRuleCount = 0
         addressEditing = false
         isHome = true
     }
@@ -176,6 +147,58 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         detectLinks()
     }
 
+    // MARK: 广告屏蔽
+
+    func toggleAdPicker() {
+        if isAdPickerActive { stopAdPicker() } else { startAdPicker() }
+    }
+
+    func startAdPicker() {
+        guard !isHome else { return }
+        isAdPickerActive = true
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.webView.evaluateJavaScript("window.__wbStartAdPicker && window.__wbStartAdPicker()")
+        }
+    }
+
+    func stopAdPicker() {
+        guard isAdPickerActive else { return }
+        isAdPickerActive = false
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.webView.evaluateJavaScript("window.__wbStopAdPicker && window.__wbStopAdPicker(false)")
+        }
+    }
+
+    func clearManualAdRules() {
+        let host = webView.url?.host ?? currentURL?.host ?? ""
+        guard !host.isEmpty else { return }
+        adRules.clear(host: host)
+        refreshManualRuleCount(host: host)
+        reload()
+    }
+
+    private func refreshManualRuleCount(host: String? = nil) {
+        let h = host ?? webView.url?.host ?? currentURL?.host ?? ""
+        manualAdRuleCount = h.isEmpty ? 0 : adRules.rules(for: h).count
+    }
+
+    private func applyManualAdRules() {
+        guard !isHome else { return }
+        let host = webView.url?.host ?? currentURL?.host ?? ""
+        refreshManualRuleCount(host: host)
+        guard !host.isEmpty else { return }
+        let rules = adRules.rules(for: host)
+        guard let data = try? JSONSerialization.data(withJSONObject: rules),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let js = "window.__wbApplyAdRules && window.__wbApplyAdRules(\(json));"
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.webView.evaluateJavaScript(js)
+        }
+    }
+
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -183,11 +206,14 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         isLoading = true
         errorMessage = nil
         detectedLinks = []
+        currentPageIconURL = nil
+        isAdPickerActive = false
         updateNavigationState()
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         updateNavigationState()
+        applyManualAdRules()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -195,7 +221,14 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         progress = 1
         updateNavigationState()
         syncAddressAndTitle()
+        // 再执行一次固定缩放脚本，覆盖站点加载后改写的 viewport
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.webView.evaluateJavaScript(Self.viewportFixScript)
+        }
         detectLinks()
+        applyManualAdRules()
+        syncPageIcon()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -211,12 +244,14 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         errorMessage = "网页进程已结束，点「重试」重新加载"
     }
 
-    // 支持 target="_blank" 的链接在当前 WebView 内打开
+    // 支持 target="_blank" 的用户点击链接在当前 WebView 内打开；屏蔽脚本自动弹窗
     func webView(_ webView: WKWebView,
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+        if navigationAction.targetFrame == nil,
+           navigationAction.navigationType == .linkActivated,
+           let url = navigationAction.request.url {
             webView.load(URLRequest(url: url))
         }
         return nil
@@ -237,9 +272,28 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         decisionHandler(.allow)
     }
 
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == "adBlock" else { return }
+        guard let body = message.body as? [String: Any] else { return }
+        switch body["type"] as? String ?? "" {
+        case "blocked":
+            if let selector = body["selector"] as? String, !selector.isEmpty {
+                let host = webView.url?.host ?? currentURL?.host ?? ""
+                adRules.add(selector, host: host)
+                refreshManualRuleCount(host: host)
+            }
+        case "exit":
+            isAdPickerActive = false
+        default:
+            break
+        }
+    }
+
     private func handleFailure(_ error: Error) {
         let nsError = error as NSError
-        // 用户主动停止/跳转时的 NSURLErrorCancelled 不当作错误显示
         if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled { return }
         isLoading = false
         errorMessage = nsError.localizedDescription
@@ -258,6 +312,19 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
             if !addressEditing { address = url.absoluteString }
         }
         title = webView.title ?? ""
+    }
+
+    private func syncPageIcon() {
+        let js = "(function(){try{var l=document.querySelector('link[rel~=\"icon\"],link[rel=\"shortcut icon\"],link[rel=\"apple-touch-icon\"],link[rel=\"apple-touch-icon-precomposed\"]');return l && l.href ? l.href : '';}catch(e){return '';}})()"
+        Task { [weak self] in
+            guard let self, !self.isHome else { return }
+            let value = (try? await self.webView.evaluateJavaScript(js)) as? String
+            if let value, !value.isEmpty {
+                self.currentPageIconURL = value
+            } else {
+                self.currentPageIconURL = nil
+            }
+        }
     }
 
     // MARK: - 页面链接识别（115 分享 / magnet / ed2k）
@@ -295,7 +362,6 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.scanLinks(webView: webView, generation: gen)
-            // 有些站点的链接是稍后动态插入的，再扫一次
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled, self.pageGeneration == gen, !self.isHome else { return }
             await self.scanLinks(webView: webView, generation: gen)
@@ -311,10 +377,232 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
                   let data = json.data(using: .utf8),
                   let list = try? JSONSerialization.jsonObject(with: data) as? [String] else { return }
             detectedLinks = list
-        } catch {
-            // 页面不支持脚本 / 加载失败时忽略识别错误
-        }
+        } catch {}
     }
+
+    // MARK: - 注入脚本（固定缩放 / 自动去广告 / 手动选点去广告）
+
+    private static let viewportFixScript = #"""
+    (function() {
+      function apply() {
+        try {
+          var head = document.head || document.documentElement;
+          if (!head) return;
+          var meta = document.querySelector('meta[name="viewport"]');
+          if (!meta) {
+            meta = document.createElement('meta');
+            meta.setAttribute('name', 'viewport');
+            head.appendChild(meta);
+          }
+          meta.setAttribute('content', 'width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no');
+          var style = document.getElementById('__wb_fixed_size');
+          if (!style) {
+            style = document.createElement('style');
+            style.id = '__wb_fixed_size';
+            head.appendChild(style);
+          }
+          style.textContent = 'html, body { -webkit-text-size-adjust: 100% !important; text-size-adjust: 100% !important; }';
+        } catch (e) {}
+      }
+      apply();
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply);
+      setTimeout(apply, 400);
+    })();
+    """#
+
+    private static let adBlockScript = #"""
+    (function() {
+      if (window.__wbAdBlockInstalled) return;
+      window.__wbAdBlockInstalled = true;
+
+      const AD_TOKEN = /(^|[\s_-])(ad|ads|advert|advertisement|advertising|adbox|adslot|adunit|adwrap|adbanner|adsbygoogle|sponsor|sponsored)([\s_-]|$)/i;
+      const AD_IFRAME = /(doubleclick|googlesyndication|googleads|adservice|ad-system|adsystem|adnxs|taboola|outbrain|googletag|amazon-adsystem|admaster|miaozhen)/i;
+
+      function ensureAutoStyle() {
+        var style = document.getElementById('__wb_auto_ad_css');
+        if (!style) {
+          style = document.createElement('style');
+          style.id = '__wb_auto_ad_css';
+          (document.head || document.documentElement).appendChild(style);
+        }
+        style.textContent = 'ins.adsbygoogle, .adsbygoogle, [id^="google_ads_"], [id^="div-gpt-ad"], [id^="ad-slot"], [id^="ad_slot"], [data-ad-client], [data-ad-slot], [class*="adsbygoogle"], iframe[src*="doubleclick.net"], iframe[src*="googlesyndication.com"], iframe[src*="adservice.google"], iframe[src*="googleads"] { display: none !important; }';
+      }
+
+      function hide(el) {
+        if (!el || el === document.body || el === document.documentElement) return;
+        try { el.style.setProperty('display', 'none', 'important'); } catch (e) {}
+        try { el.setAttribute('data-wb-hidden', '1'); } catch (e) {}
+      }
+
+      function scan(root) {
+        var els = [];
+        try {
+          els = root && root.querySelectorAll ? root.querySelectorAll('iframe,ins,div,aside,section,span,a,img') : [];
+        } catch (e) { return; }
+        for (var i = 0; i < els.length; i++) {
+          var el = els[i];
+          if (!el || el.getAttribute('data-wb-hidden') === '1') continue;
+          var meta = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+          if (el.tagName === 'IFRAME') {
+            var src = (el.getAttribute('src') || '').toLowerCase();
+            if (AD_IFRAME.test(src) || AD_TOKEN.test(meta)) hide(el);
+            continue;
+          }
+          if (!AD_TOKEN.test(meta)) continue;
+          if (el.tagName === 'VIDEO' || el.tagName === 'MAIN' || el.tagName === 'ARTICLE' || el.tagName === 'BODY') continue;
+          try {
+            var text = el.innerText || '';
+            if (text.length > 1500) continue;
+            if (el.querySelector && el.querySelector('video, main, article')) continue;
+          } catch (e) {}
+          hide(el);
+        }
+      }
+
+      window.__wbApplyAdRules = function(rules) {
+        var style = document.getElementById('__wb_manual_ad_css');
+        if (!style) {
+          style = document.createElement('style');
+          style.id = '__wb_manual_ad_css';
+          (document.head || document.documentElement).appendChild(style);
+        }
+        var list = Array.isArray(rules) ? rules : [];
+        style.textContent = list.filter(function(s) { return !!s; }).map(function(s) {
+          return s + ' { display: none !important; }';
+        }).join('\n');
+      };
+
+      // ---- 手动选点屏蔽 ----
+      var picking = false;
+      var pickerBar = null;
+
+      function cssEscape(value) {
+        if (window.CSS && CSS.escape) return CSS.escape(value);
+        return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+      }
+
+      function buildSelector(el) {
+        try {
+          if (el.id) {
+            var idSel = '#' + cssEscape(el.id);
+            if (document.querySelectorAll(idSel).length === 1) return idSel;
+          }
+        } catch (e) {}
+        var path = [];
+        var node = el;
+        for (var depth = 0; depth < 5 && node && node.nodeType === 1 && node !== document.body && node !== document.documentElement; depth++) {
+          var seg = node.tagName.toLowerCase();
+          var cls = typeof node.className === 'string'
+            ? node.className.trim().split(/\s+/).filter(Boolean).slice(0, 2)
+            : [];
+          if (cls.length) seg += '.' + cls.map(cssEscape).join('.');
+          var parent = node.parentElement;
+          if (parent) {
+            var siblings = Array.prototype.slice.call(parent.children).filter(function(c) { return c.tagName === node.tagName; });
+            if (siblings.length > 1) seg += ':nth-of-type(' + (siblings.indexOf(node) + 1) + ')';
+          }
+          path.unshift(seg);
+          var candidate = path.join(' > ');
+          try {
+            if (document.querySelectorAll(candidate).length === 1) return candidate;
+          } catch (e) {}
+          node = parent;
+        }
+        return path.join(' > ');
+      }
+
+      function ensurePickerBar() {
+        if (pickerBar) { pickerBar.style.display = 'flex'; return; }
+        pickerBar = document.createElement('div');
+        pickerBar.id = '__wb_ad_picker_bar';
+        pickerBar.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;background:rgba(20,20,20,.94);color:#fff;font:14px -apple-system,sans-serif;padding:10px 14px;display:flex;align-items:center;gap:10px;box-sizing:border-box;';
+        var label = document.createElement('span');
+        label.textContent = '点选要屏蔽的广告元素';
+        label.style.flex = '1';
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = '退出';
+        btn.style.cssText = 'padding:7px 14px;border:0;border-radius:8px;background:#fff;color:#111;font-weight:600;';
+        btn.addEventListener('click', function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.__wbStopAdPicker(true);
+        }, true);
+        pickerBar.appendChild(label);
+        pickerBar.appendChild(btn);
+        (document.body || document.documentElement).appendChild(pickerBar);
+      }
+
+      function removePickerBar() {
+        if (pickerBar && pickerBar.parentNode) pickerBar.parentNode.removeChild(pickerBar);
+        pickerBar = null;
+      }
+
+      function onPickerClick(e) {
+        if (!picking) return;
+        if (pickerBar && pickerBar.contains(e.target)) return;
+        var el = e.target && e.target.nodeType === 1 ? e.target : (e.target && e.target.parentElement);
+        if (!el || el === document.body || el === document.documentElement) return;
+        e.preventDefault();
+        e.stopPropagation();
+        try { e.stopImmediatePropagation(); } catch (err) {}
+        var selector = buildSelector(el);
+        if (!selector) return;
+        hide(el);
+        try {
+          window.webkit.messageHandlers.adBlock.postMessage({ type: 'blocked', selector: selector });
+        } catch (err) {}
+      }
+
+      window.__wbStartAdPicker = function() {
+        if (picking) return;
+        picking = true;
+        ensurePickerBar();
+        document.addEventListener('click', onPickerClick, true);
+      };
+
+      window.__wbStopAdPicker = function(notify) {
+        if (!picking) return;
+        picking = false;
+        document.removeEventListener('click', onPickerClick, true);
+        removePickerBar();
+        if (notify) {
+          try { window.webkit.messageHandlers.adBlock.postMessage({ type: 'exit' }); } catch (e) {}
+        }
+      };
+
+      function boot() {
+        ensureAutoStyle();
+        scan(document);
+        applyManualRulesCurrent();
+        if (!window.__wbAdObserver) {
+          window.__wbAdObserver = new MutationObserver(function() {
+            if (window.__wbAdScanScheduled) return;
+            window.__wbAdScanScheduled = true;
+            setTimeout(function() {
+              window.__wbAdScanScheduled = false;
+              scan(document);
+            }, 200);
+          });
+          try {
+            window.__wbAdObserver.observe(document.documentElement, { childList: true, subtree: true });
+          } catch (e) {}
+        }
+      }
+
+      function applyManualRulesCurrent() {
+        try {
+          if (Array.isArray(window.__wbInitialAdRules)) window.__wbApplyAdRules(window.__wbInitialAdRules);
+        } catch (e) {}
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', boot);
+      } else {
+        boot();
+      }
+    })();
+    """#
 }
 
 // MARK: - 页面视图
@@ -335,21 +623,27 @@ struct WebBrowserView: View {
     @FocusState private var addressFocused: Bool
     @State private var homeQuery = ""
     @State private var favoriteEditor: FavoriteEditorRequest?
+    @State private var showTopBar = true
+    @State private var topBarHideTask: Task<Void, Never>?
 
     private struct FavoriteEditorRequest: Identifiable {
         let id = UUID()
         let existing: WebFavorite?
+        let suggested: WebFavorite?
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if !model.isHome {
-                addressBar
-                if model.isLoading {
-                    ProgressView(value: model.progress)
-                        .progressViewStyle(.linear)
-                        .tint(.accentColor)
+            if !model.isHome && showTopBar {
+                VStack(spacing: 0) {
+                    addressBar
+                    if model.isLoading {
+                        ProgressView(value: model.progress)
+                            .progressViewStyle(.linear)
+                            .tint(.accentColor)
+                    }
                 }
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             ZStack {
                 WebViewContainer(model: model)
@@ -378,22 +672,52 @@ struct WebBrowserView: View {
         }
         .background(Color(.systemBackground))
         .toolbar(.hidden, for: .navigationBar)
+        .background(TabBarReselectWatcher())
         .onChange(of: addressFocused) { _, focused in
             model.addressEditing = focused
+            if focused {
+                topBarHideTask?.cancel()
+            } else if !model.isHome {
+                wakeTopBar()
+            }
+        }
+        .onChange(of: model.isHome) { _, home in
+            topBarHideTask?.cancel()
+            if home {
+                showTopBar = true
+            } else {
+                wakeTopBar()
+            }
         }
         .onChange(of: model.pendingLinkToAdd) { _, link in
             guard let link, !link.isEmpty else { return }
             model.pendingLinkToAdd = nil
             DeepLinkRouter.shared.submit(seed: link)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .webBrowserTabReselected)) { _ in
+            if !model.isHome {
+                wakeTopBar()
+            }
+        }
         .sheet(item: $favoriteEditor) { request in
-            FavoriteEditorView(existing: request.existing) { name, url in
+            FavoriteEditorView(existing: request.existing, suggested: request.suggested) { name, url, icon in
                 if let existing = request.existing {
-                    favorites.update(existing, name: name, url: url)
+                    favorites.update(existing, name: name, url: url, iconURL: icon)
                 } else {
-                    favorites.add(name: name, url: url)
+                    favorites.add(name: name, url: url, iconURL: icon)
                 }
             }
+        }
+    }
+
+    /// 显示顶部地址栏，并在 3.5 秒无操作后自动隐藏；再次点击底部「网页」标签可重新唤醒
+    private func wakeTopBar() {
+        topBarHideTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.18)) { showTopBar = true }
+        topBarHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, !addressFocused, !model.isHome else { return }
+            withAnimation(.easeInOut(duration: 0.18)) { showTopBar = false }
         }
     }
 
@@ -483,7 +807,7 @@ struct WebBrowserView: View {
             model.openInput(favorite.url)
         } label: {
             VStack(spacing: 7) {
-                FaviconView(urlString: favorite.url)
+                FaviconView(urlString: favorite.url, iconURL: favorite.iconURL)
                     .frame(width: 52, height: 52)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 13))
                 Text(favorite.name.isEmpty ? favorite.url : favorite.name)
@@ -496,7 +820,7 @@ struct WebBrowserView: View {
         .buttonStyle(.plain)
         .contextMenu {
             Button {
-                favoriteEditor = FavoriteEditorRequest(existing: favorite)
+                favoriteEditor = FavoriteEditorRequest(existing: favorite, suggested: nil)
             } label: {
                 Label("编辑", systemImage: "pencil")
             }
@@ -510,7 +834,7 @@ struct WebBrowserView: View {
 
     private var addFavoriteTile: some View {
         Button {
-            favoriteEditor = FavoriteEditorRequest(existing: nil)
+            favoriteEditor = FavoriteEditorRequest(existing: nil, suggested: nil)
         } label: {
             VStack(spacing: 7) {
                 Image(systemName: "plus")
@@ -529,13 +853,13 @@ struct WebBrowserView: View {
     // MARK: 地址栏与识别结果
 
     private var addressBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Button {
                 model.goBack()
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 34, height: 36)
+                    .frame(width: 30, height: 36)
             }
             .disabled(!model.canGoBack)
             .opacity(model.canGoBack ? 1 : 0.35)
@@ -546,13 +870,13 @@ struct WebBrowserView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 34, height: 36)
+                    .frame(width: 30, height: 36)
             }
             .disabled(!model.canGoForward)
             .opacity(model.canGoForward ? 1 : 0.35)
             .accessibilityLabel("前进")
 
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "globe")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -580,21 +904,51 @@ struct WebBrowserView: View {
                 }
                 .accessibilityLabel(model.isLoading ? "停止加载" : "刷新")
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 9)
             .frame(height: 36)
             .background(Color(.secondarySystemBackground), in: Capsule())
 
+            Button {
+                model.goHome()
+            } label: {
+                Image(systemName: "house")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 30, height: 36)
+            }
+            .accessibilityLabel("一键返回首页")
+
             Menu {
                 Button {
-                    model.goHome()
+                    favoriteCurrentPage()
                 } label: {
-                    Label("回到首页", systemImage: "house")
+                    Label("收藏当前网页", systemImage: "star.badge.plus")
                 }
                 Button {
                     model.refreshDetectedLinks()
                 } label: {
                     Label("重新识别页面链接", systemImage: "link.badge.plus")
                 }
+                if model.isAdPickerActive {
+                    Button {
+                        model.stopAdPicker()
+                    } label: {
+                        Label("退出手动屏蔽", systemImage: "hand.tap")
+                    }
+                } else {
+                    Button {
+                        model.startAdPicker()
+                    } label: {
+                        Label("手动屏蔽广告", systemImage: "hand.tap")
+                    }
+                }
+                if model.manualAdRuleCount > 0 {
+                    Button(role: .destructive) {
+                        model.clearManualAdRules()
+                    } label: {
+                        Label("清除本站手动屏蔽（\(model.manualAdRuleCount)）", systemImage: "trash")
+                    }
+                }
+                Divider()
                 if let url = model.currentURL ?? URL(string: model.address) {
                     Button {
                         UIApplication.shared.open(url)
@@ -610,11 +964,11 @@ struct WebBrowserView: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 19))
-                    .frame(width: 34, height: 36)
+                    .frame(width: 30, height: 36)
             }
             .accessibilityLabel("更多")
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(.bar)
     }
@@ -644,116 +998,13 @@ struct WebBrowserView: View {
             .padding(14)
         }
     }
-}
 
-// MARK: - 收藏网址图标与编辑页
-
-private struct FaviconView: View {
-    let urlString: String
-
-    private var faviconURL: URL? {
-        var value = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !value.lowercased().hasPrefix("http://"), !value.lowercased().hasPrefix("https://") {
-            value = "https://" + value
-        }
-        guard let host = URL(string: value)?.host, !host.isEmpty else { return nil }
-        return URL(string: "https://\(host)/favicon.ico")
-    }
-
-    var body: some View {
-        if let faviconURL {
-            AsyncImage(url: faviconURL) { phase in
-                if let image = phase.image {
-                    image
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 32, height: 32)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                } else if phase.error != nil {
-                    fallbackIcon
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-            }
-        } else {
-            fallbackIcon
-        }
-    }
-
-    private var fallbackIcon: some View {
-        Image(systemName: "globe")
-            .font(.title3)
-            .foregroundStyle(.secondary)
-    }
-}
-
-private struct FavoriteEditorView: View {
-    let existing: WebFavorite?
-    let onSave: (String, String) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var name: String
-    @State private var url: String
-    @State private var error: String?
-
-    init(existing: WebFavorite?, onSave: @escaping (String, String) -> Void) {
-        self.existing = existing
-        self.onSave = onSave
-        _name = State(initialValue: existing?.name ?? "")
-        _url = State(initialValue: existing?.url ?? "https://")
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("名称") {
-                    TextField("例如：115 首页", text: $name)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                Section("网址") {
-                    TextField("https://example.com", text: $url)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                if let error {
-                    Section {
-                        Text(error)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
-                }
-            }
-            .navigationTitle(existing == nil ? "添加收藏网址" : "编辑收藏网址")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { save() }
-                }
-            }
-        }
-    }
-
-    private func save() {
-        var value = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else {
-            error = "请输入网址"
-            return
-        }
-        if !value.lowercased().hasPrefix("http://"), !value.lowercased().hasPrefix("https://") {
-            value = "https://" + value
-        }
-        guard let parsed = URL(string: value), let host = parsed.host, !host.isEmpty else {
-            error = "网址格式不正确"
-            return
-        }
-        let finalName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        onSave(finalName.isEmpty ? host : finalName, parsed.absoluteString)
-        dismiss()
+    private func favoriteCurrentPage() {
+        guard let url = model.currentURL ?? URL(string: model.address),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return }
+        let name = model.title.isEmpty ? (url.host ?? "网站") : model.title
+        let suggested = WebFavorite(name: name, url: url.absoluteString, iconURL: model.currentPageIconURL)
+        favoriteEditor = FavoriteEditorRequest(existing: nil, suggested: suggested)
     }
 }
