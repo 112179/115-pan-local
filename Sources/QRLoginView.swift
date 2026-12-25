@@ -4,6 +4,8 @@ import CoreImage
 struct QRLoginView: View {
     @EnvironmentObject private var auth: AuthStore
     @Environment(\.scenePhase) private var scenePhase
+    /// 记住上次选择的登录类型，默认 iPhone 原生端
+    @AppStorage("login.type") private var loginTypeRaw = LoginType.ios.rawValue
 
     @State private var token: QRToken?
     @State private var status = 0
@@ -33,6 +35,8 @@ struct QRLoginView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.top, 20)
+
+                loginTypePicker
 
                 qrView
 
@@ -81,10 +85,54 @@ struct QRLoginView: View {
             .navigationBarHidden(true)
         }
         .task { await start(resetAutoRefresh: true) }
+        .onChange(of: loginTypeRaw) { _, _ in
+            // 切换登录类型：立即作废旧轮询并重新获取二维码
+            autoRefreshCount = 0
+            Task { await start(resetAutoRefresh: true) }
+        }
         .onDisappear {
             generation += 1
             pollTask?.cancel()
             pollTask = nil
+        }
+    }
+
+    private var loginType: LoginType {
+        LoginType(rawValue: loginTypeRaw) ?? .ios
+    }
+
+    private var loginTypePicker: some View {
+        VStack(spacing: 4) {
+            Menu {
+                ForEach(LoginType.allCases) { type in
+                    Button {
+                        guard type.rawValue != loginTypeRaw else { return }
+                        loginTypeRaw = type.rawValue
+                    } label: {
+                        if type == loginType {
+                            Label(type.title, systemImage: "checkmark")
+                        } else {
+                            Text(type.title)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.crop.circle")
+                    Text("登录类型：\(loginType.title)")
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                }
+                .font(.footnote.weight(.medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemBackground), in: Capsule())
+            }
+            Text(loginType.note)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 8)
         }
     }
 
@@ -136,6 +184,7 @@ struct QRLoginView: View {
     private func start(resetAutoRefresh: Bool) async {
         generation += 1
         let gen = generation
+        let type = loginType
         pollTask?.cancel()
         pollTask = nil
         if resetAutoRefresh {
@@ -154,7 +203,7 @@ struct QRLoginView: View {
             token = fresh
             status = 0
             loading = false
-            pollTask = Task { await runPoll(for: fresh, generation: gen) }
+            pollTask = Task { await runPoll(for: fresh, type: type, generation: gen) }
         } catch {
             guard gen == generation else { return }
             loading = false
@@ -175,10 +224,10 @@ struct QRLoginView: View {
     }
 
     @MainActor
-    private func runPoll(for initialToken: QRToken, generation gen: Int) async {
+    private func runPoll(for initialToken: QRToken, type: LoginType, generation gen: Int) async {
         var current = initialToken
         while gen == generation && !Task.isCancelled {
-            let stop = await pollOnce(current, generation: gen)
+            let stop = await pollOnce(current, type: type, generation: gen)
             if gen != generation || Task.isCancelled { return }
 
             switch stop {
@@ -224,7 +273,7 @@ struct QRLoginView: View {
     }
 
     @MainActor
-    private func pollOnce(_ token: QRToken, generation gen: Int) async -> PollStop {
+    private func pollOnce(_ token: QRToken, type: LoginType, generation gen: Int) async -> PollStop {
         for _ in 0..<maxPollsPerCode {
             do {
                 try await Task.sleep(nanoseconds: pollInterval)
@@ -243,7 +292,7 @@ struct QRLoginView: View {
                 switch value {
                 case 2:
                     do {
-                        let cookie = try await API115.qrLogin(uid: token.uid)
+                        let cookie = try await API115.qrLogin(uid: token.uid, type: type)
                         if gen != generation { return .aborted }
                         message = ""
                         hint = ""

@@ -2,11 +2,11 @@
 
 在 iPhone 上扫码登录 115，**直连 115 服务器**浏览网盘、解析直链并播放，不需要任何后端服务器。
 
-> 最新版本：**v1.8.7** —— [下载 Release](https://github.com/112179/115-pan-local/releases/latest)
+> 最新版本：**v1.8.9** —— [下载 Release](https://github.com/112179/115-pan-local/releases/latest)
 
 ## 功能
 
-- **扫码登录**：App 内调用 `qrcodeapi.115.com`，Cookie 存 Keychain
+- **扫码登录**：App 内调用 `qrcodeapi.115.com`，Cookie 存 Keychain；扫码页可切换登录类型（iPhone 原生 / iPad / 安卓 / 支付宝小程序 / 微信小程序），切换后自动刷新二维码（v1.8.9）
 - **云盘浏览**：目录分页、搜索、筛选、文件管理（重命名 / 移动 / 删除 / 新建文件夹）；最近目录短期缓存，名称 / 大小排序（仅已加载项目）
 - **直链播放**：App 内完成 AES-128-CBC + RSA + LZ4 解析，不经过第三方
 - **播放器（v1.6 起换用 AetherEngine）**
@@ -33,7 +33,7 @@ Release 里是**未签名 IPA**，需要自行签名：
 - 或者 AltStore / SideStore / 自签工具
 
 ```bash
-shasum -a 256 Pan115Local-1.8.7-unsigned.ipa
+shasum -a 256 Pan115Local-1.8.9-unsigned.ipa
 ```
 
 ## 构建

@@ -7,6 +7,56 @@ struct QRToken: Decodable {
     let qrcode: String
 }
 
+/// 115 扫码登录类型（绑定到不同登录设备端，会话互相隔离，避免多端互踢）
+enum LoginType: String, CaseIterable, Identifiable {
+    case ios
+    case ipad
+    case android
+    case alipaymini
+    case wechatmini
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .ios: return "iPhone 原生端（推荐）"
+        case .ipad: return "iPad 端"
+        case .android: return "安卓端"
+        case .alipaymini: return "支付宝小程序"
+        case .wechatmini: return "微信小程序"
+        }
+    }
+
+    var note: String {
+        switch self {
+        case .ios: return "115 生活苹果端，与支付宝 / 微信小程序等其他端互不顶号"
+        case .ipad: return "115 生活苹果平板端，独立会话"
+        case .android: return "115 生活安卓端，独立会话"
+        case .alipaymini: return "支付宝小程序端；与使用同登录类型的其他 App 可能互踢"
+        case .wechatmini: return "微信小程序端，独立于 iOS / 支付宝端"
+        }
+    }
+
+    /// 绑定登录设备的接口分支（与 p115client 的 app 名对应）
+    var loginPath: String {
+        switch self {
+        case .ios, .ipad: return "ios"
+        case .android: return "android"
+        case .alipaymini: return "alipaymini"
+        case .wechatmini: return "wechatmini"
+        }
+    }
+
+    /// 苹果端登录接口要求的原生客户端 UA；其它端用默认 UA
+    var loginUserAgent: String? {
+        switch self {
+        case .ios: return "UPhone/1.0.0"
+        case .ipad: return "UPad/1.0.0"
+        default: return nil
+        }
+    }
+}
+
 struct DirectFile: Identifiable, Decodable {
     let id: String
     let name: String
@@ -228,16 +278,16 @@ struct API115 {
         return 0
     }
 
-    static func qrLogin(uid: String) async throws -> String {
-        // ios 分支要求 User-Agent 为原生客户端标识 UPhone/1.0.0（参考 p115client），
-        // 返回原生 iPhone 会话 Cookie，与 alipaymini（_R2_）端会话隔离，不会互相顶下线。
-        var comp = URLComponents(string: "https://qrcodeapi.115.com/app/1.0/ios/1.0/login/qrcode/")!
+    static func qrLogin(uid: String, type: LoginType = .ios) async throws -> String {
+        // 不同登录端绑定不同设备类型（会话隔离），避免与其他客户端互踢下线；
+        // 苹果端登录接口还要求对应的原生客户端 UA（参考 p115client）。
+        var comp = URLComponents(string: "https://qrcodeapi.115.com/app/1.0/\(type.loginPath)/1.0/login/qrcode/")!
         comp.query = nil
         let body = Array("account=\(uid)".utf8)
         let (data, http) = try await API115(cookie: "").request(comp.url!,
                                                                method: "POST",
                                                                body: body,
-                                                               userAgent: "UPhone/1.0.0")
+                                                               userAgent: type.loginUserAgent ?? API115.userAgent)
         guard http.statusCode == 200 else { throw API115Error.http(http.statusCode) }
         let obj = try API115(cookie: "").json(data)
         guard let payload = obj["data"] as? [String: Any],
