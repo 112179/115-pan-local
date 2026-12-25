@@ -4,6 +4,7 @@ import UIKit
 private enum SettingsConfirmation {
     case logout
     case clearHistory
+    case importCookie(String)
 }
 
 struct SettingsView: View {
@@ -12,6 +13,7 @@ struct SettingsView: View {
     @State private var tests: [(String, Bool)] = []
     @State private var confirmation: SettingsConfirmation?
     @State private var historyError: String?
+    @State private var cookieNotice: String?
 
     @AppStorage("player.longPress") private var longPress = "speed2"
     @AppStorage("player.doubleTap") private var doubleTap = 10
@@ -39,13 +41,28 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section("账号") {
+            Section {
                 LabeledContent("状态", value: auth.isLoggedIn ? auth.accountName : "未登录")
+                Button {
+                    copyLoginCookie()
+                } label: {
+                    Label("复制登录信息", systemImage: "doc.on.doc")
+                }
+                .disabled(!auth.isLoggedIn)
+                Button {
+                    importLoginCookieFromClipboard()
+                } label: {
+                    Label("从剪贴板导入登录信息", systemImage: "square.and.arrow.down")
+                }
                 Button(role: .destructive) {
                     confirmation = .logout
                 } label: {
                     Text("退出登录")
                 }
+            } header: {
+                Text("账号")
+            } footer: {
+                Text("登录信息可在 115-pan-local 与 98tang 等本机 App 之间通过剪贴板共用同一个 115 登录会话；等同于账号凭证，请勿发给他人。")
             }
 
             Section("登录诊断") {
@@ -197,10 +214,45 @@ struct SettingsView: View {
                 Button("退出登录", role: .destructive) { auth.logout() }
             case .clearHistory:
                 Button("清空", role: .destructive) { historyStore.removeAll() }
+            case .importCookie(let raw):
+                Button("导入并替换账号", role: .destructive) { performImportCookie(raw) }
             }
             Button("取消", role: .cancel) { confirmation = nil }
         } message: { action in
             Text(confirmationMessage(for: action))
+        }
+        .alert("登录信息", isPresented: Binding(get: { cookieNotice != nil },
+                                                set: { if !$0 { cookieNotice = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(cookieNotice ?? "")
+        }
+    }
+
+    private func copyLoginCookie() {
+        guard auth.isLoggedIn else { return }
+        UIPasteboard.general.string = auth.cookie
+        cookieNotice = "已复制登录信息。请到另一个 App 选择「从剪贴板导入登录信息」，导入后建议清空剪贴板。"
+    }
+
+    private func importLoginCookieFromClipboard() {
+        let raw = UIPasteboard.general.string ?? ""
+        guard let cleaned = AuthStore.cleanedCookie(from: raw) else {
+            cookieNotice = "剪贴板里没有有效的 115 登录信息（需要 UID/CID/SEID/KID，且不能是 _A1_ 网页会话）。"
+            return
+        }
+        if auth.isLoggedIn {
+            confirmation = .importCookie(cleaned)
+        } else {
+            performImportCookie(cleaned)
+        }
+    }
+
+    private func performImportCookie(_ raw: String) {
+        if auth.importCookie(raw) {
+            cookieNotice = "已导入登录信息并切换账号。"
+        } else {
+            cookieNotice = "导入失败：登录信息格式不正确。"
         }
     }
 
@@ -208,6 +260,7 @@ struct SettingsView: View {
         switch confirmation {
         case .logout: return "确定要退出登录吗？"
         case .clearHistory: return "确定要清空播放历史吗？"
+        case .importCookie: return "确定要导入登录信息吗？"
         case .none: return ""
         }
     }
@@ -218,6 +271,8 @@ struct SettingsView: View {
             return "退出后会清除本机保存的登录态，需要重新用 115 App 扫码登录。"
         case .clearHistory:
             return "会删除当前账号在本机保存的全部播放记录与续播断点，无法恢复；不会删除云盘文件，也不影响其他账号。"
+        case .importCookie:
+            return "将替换当前已登录的 115 账号，并用导入的登录信息重新加载历史与缓存。"
         }
     }
 }

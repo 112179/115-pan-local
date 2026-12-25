@@ -74,6 +74,14 @@ struct QRLoginView: View {
                 .buttonStyle(.bordered)
                 .disabled(loading)
 
+                Button {
+                    importFromClipboard()
+                } label: {
+                    Label("从剪贴板导入登录信息", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.bordered)
+                .disabled(loading)
+
                 Spacer()
 
                 Text("登录态保存在本机 Keychain，退出后即清除。")
@@ -161,6 +169,22 @@ struct QRLoginView: View {
             ProgressView()
                 .frame(width: 220, height: 220)
         }
+    }
+
+    /// 从另一个 App（如 98tang）复制的 115 Cookie 直接登录，共用同一个会话。
+    @MainActor
+    private func importFromClipboard() {
+        let raw = UIPasteboard.general.string ?? ""
+        guard let cleaned = AuthStore.cleanedCookie(from: raw) else {
+            message = "剪贴板里没有有效的 115 登录信息（需要 UID/CID/SEID/KID，且不能是 _A1_ 网页会话）"
+            return
+        }
+        generation += 1
+        pollTask?.cancel()
+        pollTask = nil
+        message = ""
+        hint = ""
+        auth.save(cookie: cleaned)
     }
 
     private var statusText: String {
