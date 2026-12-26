@@ -242,7 +242,7 @@ final class WebUserScriptsStore: ObservableObject {
     private let storageKey = "webBrowser.userScripts"
     private let seededKey = "webBrowser.userScripts.builtinShubSeeded"
     private let builtinRevisionKey = "webBrowser.userScripts.builtinRevision"
-    private static let builtinRevision = 3
+    private static let builtinRevision = 4
 
     private init() {
         load()
