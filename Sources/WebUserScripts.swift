@@ -241,10 +241,13 @@ final class WebUserScriptsStore: ObservableObject {
     private let defaults = UserDefaults.standard
     private let storageKey = "webBrowser.userScripts"
     private let seededKey = "webBrowser.userScripts.builtinShubSeeded"
+    private let builtinRevisionKey = "webBrowser.userScripts.builtinRevision"
+    private static let builtinRevision = 3
 
     private init() {
         load()
         seedBuiltinIfNeeded()
+        refreshBuiltinIfNeeded()
     }
 
     var hasBuiltinShub: Bool {
@@ -276,6 +279,22 @@ final class WebUserScriptsStore: ObservableObject {
         } else {
             scripts.append(parsed)
         }
+        save()
+        defaults.set(Self.builtinRevision, forKey: builtinRevisionKey)
+    }
+
+    /// 内置脚本升级（新增适配规则 / 移动端布局模块）时自动替换旧版内置脚本，
+    /// 保留脚本 id（GM 数据）和用户的启用开关；升级过一次后不再覆盖用户之后的编辑。
+    private func refreshBuiltinIfNeeded() {
+        guard defaults.integer(forKey: builtinRevisionKey) < Self.builtinRevision else { return }
+        guard let code = WebUserScriptsBuiltin.shubCode(),
+              let parsed = UserScriptParser.parse(code, builtin: true) else { return }
+        defaults.set(Self.builtinRevision, forKey: builtinRevisionKey)
+        guard let index = scripts.firstIndex(where: { $0.builtin && $0.name.contains("SHub") }) else { return }
+        var updated = parsed
+        updated.id = scripts[index].id
+        updated.enabled = scripts[index].enabled
+        scripts[index] = updated
         save()
     }
 
