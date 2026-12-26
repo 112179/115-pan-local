@@ -51,6 +51,10 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         controller.addUserScript(WKUserScript(source: Self.forumCompatScript,
                                               injectionTime: .atDocumentEnd,
                                               forMainFrameOnly: true))
+        // SHub 快速默认进入：DOM 一解析完就跳增强界面，不等整页图片加载（也不等 didFinish 注入油猴脚本）
+        controller.addUserScript(WKUserScript(source: Self.shubFastEnterScript,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
         config.userContentController = controller
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -400,6 +404,40 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
             }
         }
     }
+
+    /// SHub 快速默认进入（documentEnd 执行，原生注入，先于油猴脚本的 didFinish 注入）：
+    /// 98堂/镜像的原生版块页、帖子页在 DOM 解析完成时立刻跳转到 bgshview 增强界面，
+    /// 避免“先完整加载原网站、再等油猴脚本注入后跳转”的等待。
+    /// 与油猴脚本 prelude 共用 sessionStorage 防循环键：返回原版后 10 分钟内不再自动进入。
+    private static let shubFastEnterScript = #"""
+    (function(){
+      try {
+        var params;
+        try { params = new URLSearchParams(location.search); } catch (e) { return; }
+        if (params.get("bgshview")) return;
+        if (window.__bgshAutoEnterRedirected) return;
+        var skipUntil = 0;
+        try { skipUntil = Number(sessionStorage.getItem("__bgshAutoEnterSkipUntil") || 0); } catch (e) {}
+        if (Date.now() < skipUntil) return;
+        var host = location.hostname.toLowerCase();
+        var knownHost = /(^|\.(sehuatang\.(net|org)|sehuatang\.[a-z]+|98t\.la|98tang\.[a-z]+))$/i.test(host);
+        var title = document.title || "";
+        if (!knownHost && !/98堂|色花堂|原色花堂|sehuatang|98t/i.test(title)) return;
+        var isThread = /mod=viewthread/.test(location.search) || /\/thread-\d+-/.test(location.pathname);
+        var isForum = /mod=forumdisplay/.test(location.search) || /\/forum-\d+-/.test(location.pathname);
+        if (!isThread && !isForum) return;
+        var last = 0;
+        try { last = Number(sessionStorage.getItem("__bgshAutoEnterAt") || 0); } catch (e) {}
+        if (Date.now() - last < 4000) return;
+        try { sessionStorage.setItem("__bgshAutoEnterAt", String(Date.now())); } catch (e) {}
+        var target = new URL(location.href);
+        target.searchParams.set("bgshview", isThread ? "reader" : "cards");
+        target.searchParams.set("mobile", "no");
+        window.__bgshAutoEnterRedirected = true;
+        location.replace(target.href);
+      } catch (e) {}
+    })()
+    """#
 
     /// 98堂镜像兼容脚本（documentEnd 执行）：
     /// 1. “确认访问 / Continue”安全页自动写入 _safe Cookie 并刷新；
