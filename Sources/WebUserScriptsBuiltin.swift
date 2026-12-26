@@ -12343,4 +12343,8 @@ LCBmdW5jdGlvbiAoKSB7CiAgICAgICAgZW5zdXJlUmVhZGVyU3R5bGUoKTsKICAgICAgICBzY2hl
 ZHVsZVNjYW4oKTsKICAgIH0pOwogICAgd2luZG93LmFkZEV2ZW50TGlzdGVuZXIoJ3BhZ2VzaG93
 Jywgc2NoZWR1bGVTY2FuKTsKICAgIHNjaGVkdWxlU2NhbigpOwp9KSgpOw==
 """
+    static func shubCode() -> String? {
+        guard let data = Data(base64Encoded: shubBase64, options: .ignoreUnknownCharacters) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
 }
