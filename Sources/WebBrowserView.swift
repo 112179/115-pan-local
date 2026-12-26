@@ -47,6 +47,10 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         controller.addUserScript(WKUserScript(source: Self.adBlockScript,
                                               injectionTime: .atDocumentStart,
                                               forMainFrameOnly: false))
+        // 98堂镜像兼容：自动通过“确认访问”安全页，并把手机版模板切到桌面版（SHub 脚本依赖桌面版 DOM）
+        controller.addUserScript(WKUserScript(source: Self.forumCompatScript,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: true))
         config.userContentController = controller
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -355,11 +359,13 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         guard !isHome, let url = webView.url else { return }
         guard injectedScriptGeneration != pageGeneration else { return }
         injectedScriptGeneration = pageGeneration
-        var candidates = userScripts.matchingScripts(for: url)
+        let matched = userScripts.matchingScripts(for: url)
+        let matchedIDs = Set(matched.map(\.id))
+        var candidates = matched
         // 内置 SHub 脚本即使当前域名不在列表里，也先在页面做一次轻量论坛特征预检：
         // 98堂镜像常会跳转到新域名，预检通过才注入完整脚本，避免 650KB 脚本在所有网页执行。
         if let builtin = userScripts.scripts.first(where: { $0.enabled && $0.builtin }),
-           !candidates.contains(where: { $0.id == builtin.id }) {
+           !matchedIDs.contains(builtin.id) {
             candidates.append(builtin)
         }
         guard !candidates.isEmpty else { return }
@@ -368,7 +374,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
             guard let self else { return }
             for script in candidates {
                 guard self.pageGeneration == gen, !self.isHome else { return }
-                if script.builtin {
+                if script.builtin && !matchedIDs.contains(script.id) {
                     let precheck = try? await self.webView.evaluateJavaScript(Self.forumPrecheckScript)
                     let isForum: Bool
                     if let value = precheck as? Bool {
@@ -394,6 +400,58 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
             }
         }
     }
+
+    /// 98堂镜像兼容脚本（documentEnd 执行）：
+    /// 1. “确认访问 / Continue”安全页自动写入 _safe Cookie 并刷新；
+    /// 2. 98堂/色花堂/98T 镜像的手机版页面自动写入 mobile=no 并切到桌面版模板。
+    private static let forumCompatScript = #"""
+    (function(){
+      try {
+        var bodyText = document.body ? (document.body.innerText || "") : "";
+        var gateBtn = document.querySelector(".enter-btn");
+        if (gateBtn && /即将访问|You are about to visit/i.test(bodyText)) {
+          var sid = (typeof safeid !== "undefined" && safeid) ? String(safeid) : ((typeof window.safeid !== "undefined" && window.safeid) ? String(window.safeid) : "");
+          if (sid) {
+            var gateKey = "__tb_safe_gate_try";
+            var lastGate = 0;
+            try { lastGate = Number(sessionStorage.getItem(gateKey) || 0); } catch (e) {}
+            if (Date.now() - lastGate > 8000) {
+              try { sessionStorage.setItem(gateKey, String(Date.now())); } catch (e) {}
+              document.cookie = "_safe=" + encodeURIComponent(sid) + "; path=/; max-age=31536000; SameSite=Lax";
+              location.reload();
+              return;
+            }
+          }
+        }
+
+        var host = location.hostname.toLowerCase();
+        var titleText = document.title || "";
+        var knownHost = /(^|\.)(sehuatang\.(net|org)|sehuatang\.[a-z]+|98t\.la|98tang\.[a-z]+)$/i.test(host);
+        var brandedHostOrTitle = /sehuatang|98堂|原色花堂|色花堂|98t/i.test(host + " " + titleText);
+        if (!knownHost && !brandedHostOrTitle) return;
+
+        var u = new URL(location.href);
+        var mobileParam = u.searchParams.get("mobile");
+        var mobileTitle = /手机版|Mobile/i.test(titleText);
+        var desktopScaffold = !!document.querySelector("#wp #hd, #hd #nv, #threadlisttableid, #scbar_form, #scform_form");
+        if (mobileParam === "no" && desktopScaffold) {
+          document.cookie = "mobile=no; path=/; max-age=31536000; SameSite=Lax";
+          return;
+        }
+        var looksMobile = mobileParam === "2" || mobileTitle || !desktopScaffold;
+        if (!looksMobile || mobileParam === "no") return;
+
+        var deskKey = "__tb_desktop_redirect_try";
+        var lastDesk = 0;
+        try { lastDesk = Number(sessionStorage.getItem(deskKey) || 0); } catch (e) {}
+        if (Date.now() - lastDesk < 6000) return;
+        try { sessionStorage.setItem(deskKey, String(Date.now())); } catch (e) {}
+        document.cookie = "mobile=no; path=/; max-age=31536000; SameSite=Lax";
+        u.searchParams.set("mobile", "no");
+        location.replace(u.href);
+      } catch (e) {}
+    })()
+    """#
 
     /// 轻量论坛特征预检（与内置 SHub 脚本的 isTargetForumDocument 对应，但不依赖域名白名单）
     private static let forumPrecheckScript = #"""
