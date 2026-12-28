@@ -13019,8 +13019,12 @@ ICgpIHsKICAgICAgICBlbnN1cmVSZWFkZXJTdHlsZSgpOwogICAgICAgIHNjaGVkdWxlU2Nhbigp
 OwogICAgfSk7CiAgICB3aW5kb3cuYWRkRXZlbnRMaXN0ZW5lcigncGFnZXNob3cnLCBzY2hlZHVs
 ZVNjYW4pOwogICAgc2NoZWR1bGVTY2FuKCk7Cn0pKCk7
 """
-    static func shubCode() -> String? {
+    private static let cachedShubCode: String? = {
         guard let data = Data(base64Encoded: shubBase64, options: .ignoreUnknownCharacters) else { return nil }
         return String(data: data, encoding: .utf8)
+    }()
+
+    static func shubCode() -> String? {
+        cachedShubCode
     }
 }

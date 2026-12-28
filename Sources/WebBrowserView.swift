@@ -3,6 +3,20 @@ import WebKit
 import UIKit
 
 @MainActor
+private final class LeakAvoider: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+@MainActor
 final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     @Published var address: String = ""
     @Published var title: String = ""
@@ -27,14 +41,23 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     /// 地址栏正在输入时，不让页面跳转回写地址，避免打断输入
     var addressEditing = false
 
-    let webView: WKWebView
+    private var _webView: WKWebView?
+    var hasWebView: Bool { _webView != nil }
+
     private let adRules = WebAdRulesStore.shared
     private let userScripts = WebUserScriptsStore.shared
     private var progressObservation: NSKeyValueObservation?
+    private var detectLinksTask: Task<Void, Never>?
     private var pageGeneration = 0
     private var injectedScriptGeneration = -1
 
     override init() {
+        super.init()
+    }
+
+    @discardableResult
+    func ensureWebView() -> WKWebView {
+        if let existing = _webView { return existing }
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
@@ -55,13 +78,12 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         controller.addUserScript(WKUserScript(source: Self.shubFastEnterScript,
                                               injectionTime: .atDocumentEnd,
                                               forMainFrameOnly: true))
+        let handler = LeakAvoider(self)
+        controller.add(handler, name: "adBlock")
+        controller.add(handler, name: "userScriptGM")
         config.userContentController = controller
 
         let webView = WKWebView(frame: .zero, configuration: config)
-        self.webView = webView
-        super.init()
-        controller.add(self, name: "adBlock")
-        controller.add(self, name: "userScriptGM")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -77,6 +99,8 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
                 self?.progress = max(0, min(1, value))
             }
         }
+        _webView = webView
+        return webView
     }
 
     // MARK: 地址解析 / 导航
@@ -102,6 +126,8 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
             errorMessage = "网址无效"
             return
         }
+        detectLinksTask?.cancel()
+        detectLinksTask = nil
         address = url.absoluteString
         addressEditing = false
         errorMessage = nil
@@ -110,7 +136,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         isAdPickerActive = false
         manualAdRuleCount = 0
         isHome = false
-        webView.load(URLRequest(url: url))
+        ensureWebView().load(URLRequest(url: url))
     }
 
     func submitAddress() {
@@ -118,7 +144,9 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 
     func goHome() {
-        webView.stopLoading()
+        detectLinksTask?.cancel()
+        detectLinksTask = nil
+        _webView?.stopLoading()
         isLoading = false
         errorMessage = nil
         detectedLinks = []
@@ -130,17 +158,17 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 
     func goBack() {
-        guard webView.canGoBack else { return }
+        guard let webView = _webView, webView.canGoBack else { return }
         webView.goBack()
     }
 
     func goForward() {
-        guard webView.canGoForward else { return }
+        guard let webView = _webView, webView.canGoForward else { return }
         webView.goForward()
     }
 
     func reload() {
-        if webView.url != nil {
+        if let webView = _webView, webView.url != nil {
             errorMessage = nil
             webView.reload()
         } else if !address.isEmpty {
@@ -149,12 +177,12 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 
     func stopLoading() {
-        webView.stopLoading()
+        _webView?.stopLoading()
         isLoading = false
     }
 
     func refreshDetectedLinks() {
-        guard !isHome else { return }
+        guard !isHome, _webView != nil else { return }
         detectLinks()
     }
 
@@ -165,25 +193,26 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 
     func startAdPicker() {
-        guard !isHome else { return }
+        guard !isHome, let webView = _webView else { return }
         isAdPickerActive = true
         Task { [weak self] in
-            guard let self else { return }
-            _ = try? await self.webView.evaluateJavaScript("window.__wbStartAdPicker && window.__wbStartAdPicker()")
+            guard self != nil else { return }
+            _ = try? await webView.evaluateJavaScript("window.__wbStartAdPicker && window.__wbStartAdPicker()")
         }
     }
 
     func stopAdPicker() {
         guard isAdPickerActive else { return }
         isAdPickerActive = false
+        guard let webView = _webView else { return }
         Task { [weak self] in
-            guard let self else { return }
-            _ = try? await self.webView.evaluateJavaScript("window.__wbStopAdPicker && window.__wbStopAdPicker(false)")
+            guard self != nil else { return }
+            _ = try? await webView.evaluateJavaScript("window.__wbStopAdPicker && window.__wbStopAdPicker(false)")
         }
     }
 
     func clearManualAdRules() {
-        let host = webView.url?.host ?? currentURL?.host ?? ""
+        let host = _webView?.url?.host ?? currentURL?.host ?? ""
         guard !host.isEmpty else { return }
         adRules.clear(host: host)
         refreshManualRuleCount(host: host)
@@ -191,12 +220,12 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 
     private func refreshManualRuleCount(host: String? = nil) {
-        let h = host ?? webView.url?.host ?? currentURL?.host ?? ""
+        let h = host ?? _webView?.url?.host ?? currentURL?.host ?? ""
         manualAdRuleCount = h.isEmpty ? 0 : adRules.rules(for: h).count
     }
 
     private func applyManualAdRules() {
-        guard !isHome else { return }
+        guard !isHome, let webView = _webView else { return }
         let host = webView.url?.host ?? currentURL?.host ?? ""
         refreshManualRuleCount(host: host)
         guard !host.isEmpty else { return }
@@ -205,14 +234,16 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
               let json = String(data: data, encoding: .utf8) else { return }
         let js = "window.__wbApplyAdRules && window.__wbApplyAdRules(\(json));"
         Task { [weak self] in
-            guard let self else { return }
-            _ = try? await self.webView.evaluateJavaScript(js)
+            guard self != nil else { return }
+            _ = try? await webView.evaluateJavaScript(js)
         }
     }
 
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        detectLinksTask?.cancel()
+        detectLinksTask = nil
         pageGeneration += 1
         injectedScriptGeneration = -1
         isLoading = true
@@ -235,8 +266,8 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         syncAddressAndTitle()
         // 再执行一次固定缩放脚本，覆盖站点加载后改写的 viewport
         Task { [weak self] in
-            guard let self else { return }
-            _ = try? await self.webView.evaluateJavaScript(Self.viewportFixScript)
+            guard self != nil else { return }
+            _ = try? await webView.evaluateJavaScript(Self.viewportFixScript)
         }
         detectLinks()
         applyManualAdRules()
@@ -311,7 +342,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         switch body["type"] as? String ?? "" {
         case "blocked":
             if let selector = body["selector"] as? String, !selector.isEmpty {
-                let host = webView.url?.host ?? currentURL?.host ?? ""
+                let host = _webView?.url?.host ?? currentURL?.host ?? ""
                 adRules.add(selector, host: host)
                 refreshManualRuleCount(host: host)
             }
@@ -331,12 +362,18 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 
     private func updateNavigationState() {
+        guard let webView = _webView else {
+            canGoBack = false
+            canGoForward = false
+            return
+        }
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
         currentURL = webView.url
     }
 
     private func syncAddressAndTitle() {
+        guard let webView = _webView else { return }
         if let url = webView.url {
             currentURL = url
             if !addressEditing { address = url.absoluteString }
@@ -345,10 +382,11 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 
     private func syncPageIcon() {
+        guard let webView = _webView else { return }
         let js = "(function(){try{var l=document.querySelector('link[rel~=\"icon\"],link[rel=\"shortcut icon\"],link[rel=\"apple-touch-icon\"],link[rel=\"apple-touch-icon-precomposed\"]');return l && l.href ? l.href : '';}catch(e){return '';}})()"
         Task { [weak self] in
             guard let self, !self.isHome else { return }
-            let value = (try? await self.webView.evaluateJavaScript(js)) as? String
+            let value = (try? await webView.evaluateJavaScript(js)) as? String
             if let value, !value.isEmpty {
                 self.currentPageIconURL = value
             } else {
@@ -360,7 +398,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     // MARK: - 油猴用户脚本注入
 
     private func injectUserScriptsIfNeeded() {
-        guard !isHome, let url = webView.url else { return }
+        guard !isHome, let webView = _webView, let url = webView.url else { return }
         guard injectedScriptGeneration != pageGeneration else { return }
         injectedScriptGeneration = pageGeneration
         let matched = userScripts.matchingScripts(for: url)
@@ -379,7 +417,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
             for script in candidates {
                 guard self.pageGeneration == gen, !self.isHome else { return }
                 if script.builtin && !matchedIDs.contains(script.id) {
-                    let precheck = try? await self.webView.evaluateJavaScript(Self.forumPrecheckScript)
+                    let precheck = try? await webView.evaluateJavaScript(Self.forumPrecheckScript)
                     let isForum: Bool
                     if let value = precheck as? Bool {
                         isForum = value
@@ -396,7 +434,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
                 guard self.pageGeneration == gen, !self.isHome else { return }
                 let js = Self.wrappedUserScript(script)
                 do {
-                    _ = try await self.webView.evaluateJavaScript(js)
+                    _ = try await webView.evaluateJavaScript(js)
                     DebugLog.shared.log("userscript", "注入成功 \(script.name) v\(script.version)")
                 } catch {
                     DebugLog.shared.log("userscript", "注入失败 \(script.name): \(error.localizedDescription)")
@@ -613,7 +651,7 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         document.querySelectorAll('a[href]').forEach(function(a) {
           add(a.href || a.getAttribute('href') || '');
         });
-        const text = document.body ? (document.body.innerText || '') : '';
+        const text = document.body ? (document.body.textContent || '') : '';
         const re = /(magnet:\?[^\s"'<>]+|ed2k:\/\/\|[^\s"'<>]+|https?:\/\/(?:[a-z0-9-]+\.)*(?:115|115cdn|anxia)\.com\/s\/[^\s"'<>]+)/gi;
         let m;
         while ((m = re.exec(text)) !== null) add(m[1]);
@@ -623,9 +661,11 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
     """#
 
     private func detectLinks() {
+        detectLinksTask?.cancel()
+        detectLinksTask = nil
+        guard let webView = _webView else { return }
         let gen = pageGeneration
-        let webView = self.webView
-        Task { @MainActor [weak self] in
+        detectLinksTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.scanLinks(webView: webView, generation: gen)
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -700,28 +740,33 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         try { el.setAttribute('data-wb-hidden', '1'); } catch (e) {}
       }
 
+      function checkElement(el) {
+        if (!el || el.nodeType !== 1 || el.getAttribute('data-wb-hidden') === '1') return;
+        var meta = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+        if (el.tagName === 'IFRAME') {
+          var src = (el.getAttribute('src') || '').toLowerCase();
+          if (AD_IFRAME.test(src) || AD_TOKEN.test(meta)) hide(el);
+          return;
+        }
+        if (!AD_TOKEN.test(meta)) return;
+        if (el.tagName === 'VIDEO' || el.tagName === 'MAIN' || el.tagName === 'ARTICLE' || el.tagName === 'BODY') return;
+        try {
+          var text = el.textContent || '';
+          if (text.length > 1500) return;
+          if (el.querySelector && el.querySelector('video, main, article')) return;
+        } catch (e) {}
+        hide(el);
+      }
+
       function scan(root) {
+        if (!root) return;
+        if (root.nodeType === 1) checkElement(root);
         var els = [];
         try {
-          els = root && root.querySelectorAll ? root.querySelectorAll('iframe,ins,div,aside,section,span,a,img') : [];
+          els = root.querySelectorAll ? root.querySelectorAll('iframe,ins,div,aside,section,span,a,img') : [];
         } catch (e) { return; }
         for (var i = 0; i < els.length; i++) {
-          var el = els[i];
-          if (!el || el.getAttribute('data-wb-hidden') === '1') continue;
-          var meta = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
-          if (el.tagName === 'IFRAME') {
-            var src = (el.getAttribute('src') || '').toLowerCase();
-            if (AD_IFRAME.test(src) || AD_TOKEN.test(meta)) hide(el);
-            continue;
-          }
-          if (!AD_TOKEN.test(meta)) continue;
-          if (el.tagName === 'VIDEO' || el.tagName === 'MAIN' || el.tagName === 'ARTICLE' || el.tagName === 'BODY') continue;
-          try {
-            var text = el.innerText || '';
-            if (text.length > 1500) continue;
-            if (el.querySelector && el.querySelector('video, main, article')) continue;
-          } catch (e) {}
-          hide(el);
+          checkElement(els[i]);
         }
       }
 
@@ -842,12 +887,29 @@ final class WebBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, W
         scan(document);
         applyManualRulesCurrent();
         if (!window.__wbAdObserver) {
-          window.__wbAdObserver = new MutationObserver(function() {
-            if (window.__wbAdScanScheduled) return;
+          var pendingRoots = [];
+          window.__wbAdObserver = new MutationObserver(function(mutations) {
+            for (var i = 0; i < mutations.length; i++) {
+              var added = mutations[i].addedNodes;
+              if (!added) continue;
+              for (var j = 0; j < added.length; j++) {
+                var node = added[j];
+                if (node && node.nodeType === 1) pendingRoots.push(node);
+              }
+            }
+            if (pendingRoots.length === 0 || window.__wbAdScanScheduled) return;
             window.__wbAdScanScheduled = true;
             setTimeout(function() {
               window.__wbAdScanScheduled = false;
-              scan(document);
+              var batch = pendingRoots;
+              pendingRoots = [];
+              if (batch.length > 50) {
+                scan(document);
+                return;
+              }
+              for (var k = 0; k < batch.length; k++) {
+                if (batch[k].isConnected) scan(batch[k]);
+              }
             }, 200);
           });
           try {
@@ -877,7 +939,7 @@ private struct WebViewContainer: UIViewRepresentable {
     let model: WebBrowserModel
 
     func makeUIView(context: Context) -> WKWebView {
-        model.webView
+        model.ensureWebView()
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
@@ -914,7 +976,11 @@ struct WebBrowserView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
             ZStack {
-                WebViewContainer(model: model)
+                if !model.isHome || model.hasWebView {
+                    WebViewContainer(model: model)
+                        .opacity(model.isHome ? 0 : 1)
+                        .allowsHitTesting(!model.isHome)
+                }
                 if model.isHome {
                     homeView
                 } else {

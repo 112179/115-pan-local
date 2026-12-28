@@ -207,11 +207,15 @@ enum TaskFilter {
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
     }
 
+    /// 使用已规范化的查询串匹配（避免筛选列表时重复 trim/fold）
+    static func matches(name: String, normalizedQuery: String) -> Bool {
+        if normalizedQuery.isEmpty { return true }
+        return normalize(name).contains(normalizedQuery)
+    }
+
     /// 空查询匹配全部；否则按名称包含（忽略大小写/重音/全半角）匹配
     static func matches(name: String, query: String) -> Bool {
-        let q = normalize(query)
-        if q.isEmpty { return true }
-        return normalize(name).contains(q)
+        matches(name: name, normalizedQuery: normalize(query))
     }
 }
 

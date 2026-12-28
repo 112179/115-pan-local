@@ -345,6 +345,85 @@ enum FileSortMode: String, CaseIterable, Identifiable {
 }
 
 enum FileSorter {
+    /// 预计算的自然排序键（Schwartzian transform）：每个条目仅 lowercase 并分段一次，
+    /// 避免 O(N log N) 比较过程重复分配 Array(lowercased()) 与 String 切片。
+    private struct NaturalSortKey {
+        struct Run {
+            let start: Int
+            let end: Int
+            let trimmedStart: Int
+            let isDigits: Bool
+        }
+
+        let chars: [Character]
+        let runs: [Run]
+
+        init(_ text: String) {
+            let lowered = Array(text.lowercased())
+            self.chars = lowered
+            var built: [Run] = []
+            var i = 0
+            let count = lowered.count
+            while i < count {
+                if FileSorter.isDigit(lowered[i]) {
+                    let start = i
+                    var trimmed = i
+                    while trimmed < count, lowered[trimmed] == "0" { trimmed += 1 }
+                    i = trimmed
+                    while i < count, FileSorter.isDigit(lowered[i]) { i += 1 }
+                    built.append(Run(start: start, end: i, trimmedStart: trimmed, isDigits: true))
+                } else {
+                    let start = i
+                    i += 1
+                    while i < count, !FileSorter.isDigit(lowered[i]) { i += 1 }
+                    built.append(Run(start: start, end: i, trimmedStart: start, isDigits: false))
+                }
+            }
+            self.runs = built
+        }
+
+        static func compare(_ lhs: NaturalSortKey, _ rhs: NaturalSortKey) -> Int {
+            var lr = 0
+            var rr = 0
+            var li = 0
+            var ri = 0
+            let lRuns = lhs.runs
+            let rRuns = rhs.runs
+            let lChars = lhs.chars
+            let rChars = rhs.chars
+
+            while lr < lRuns.count && rr < rRuns.count {
+                let left = lRuns[lr]
+                let right = rRuns[rr]
+                if left.isDigits && right.isDigits {
+                    let lLen = left.end - left.trimmedStart
+                    let rLen = right.end - right.trimmedStart
+                    if lLen != rLen { return lLen < rLen ? -1 : 1 }
+                    for k in 0..<lLen {
+                        let ca = lChars[left.trimmedStart + k]
+                        let cb = rChars[right.trimmedStart + k]
+                        if ca != cb { return ca < cb ? -1 : 1 }
+                    }
+                    lr += 1
+                    rr += 1
+                    li = lr < lRuns.count ? lRuns[lr].start : lChars.count
+                    ri = rr < rRuns.count ? rRuns[rr].start : rChars.count
+                } else {
+                    let ca = lChars[li]
+                    let cb = rChars[ri]
+                    if ca != cb { return ca < cb ? -1 : 1 }
+                    li += 1
+                    ri += 1
+                    if li == left.end { lr += 1 }
+                    if ri == right.end { rr += 1 }
+                }
+            }
+            if lr < lRuns.count { return 1 }
+            if rr < rRuns.count { return -1 }
+            return 0
+        }
+    }
+
     /// 文件夹优先规则（明确且固定）：
     /// - `.original`：完全保持服务端顺序，不做任何重排（包括不把文件夹提前）。
     /// - `.name`：文件夹全部在前（按名称自然排序），文件在后（按名称自然排序）。
@@ -354,33 +433,42 @@ enum FileSorter {
     /// - 所有排序都是稳定的：完全相同的键按服务端原始下标决定先后。
     static func sorted(_ items: [DirectFile], by mode: FileSortMode) -> [DirectFile] {
         guard mode.isSorted, items.count > 1 else { return items }
-        let indexed = Array(items.enumerated())
         switch mode {
         case .original:
             return items
         case .name:
-            return indexed.sorted { lhs, rhs in
+            let keyed = items.enumerated().map { (offset: $0.offset, element: $0.element, key: NaturalSortKey($0.element.name)) }
+            return keyed.sorted { lhs, rhs in
                 if lhs.element.isDir != rhs.element.isDir { return lhs.element.isDir }
-                let cmp = naturalCompare(lhs.element.name, rhs.element.name)
+                let cmp = NaturalSortKey.compare(lhs.key, rhs.key)
                 if cmp != 0 { return cmp < 0 }
                 return lhs.offset < rhs.offset
             }.map { $0.element }
         case .sizeAscending, .sizeDescending:
             let ascending = (mode == .sizeAscending)
-            let folders = indexed.filter { $0.element.isDir }
-                .sorted { $0.offset < $1.offset }
-                .map { $0.element }
-            let files = indexed.filter { !$0.element.isDir }
-                .sorted { lhs, rhs in
-                    if lhs.element.size != rhs.element.size {
-                        return ascending ? lhs.element.size < rhs.element.size : lhs.element.size > rhs.element.size
-                    }
-                    let cmp = naturalCompare(lhs.element.name, rhs.element.name)
-                    if cmp != 0 { return cmp < 0 }
-                    return lhs.offset < rhs.offset
+            var folders: [DirectFile] = []
+            var files: [(offset: Int, element: DirectFile, key: NaturalSortKey)] = []
+            files.reserveCapacity(items.count)
+            for (offset, element) in items.enumerated() {
+                if element.isDir {
+                    folders.append(element)
+                } else {
+                    files.append((offset: offset, element: element, key: NaturalSortKey(element.name)))
                 }
-                .map { $0.element }
-            return folders + files
+            }
+            files.sort { lhs, rhs in
+                if lhs.element.size != rhs.element.size {
+                    return ascending ? lhs.element.size < rhs.element.size : lhs.element.size > rhs.element.size
+                }
+                let cmp = NaturalSortKey.compare(lhs.key, rhs.key)
+                if cmp != 0 { return cmp < 0 }
+                return lhs.offset < rhs.offset
+            }
+            var result: [DirectFile] = []
+            result.reserveCapacity(items.count)
+            result.append(contentsOf: folders)
+            for entry in files { result.append(entry.element) }
+            return result
         }
     }
 
@@ -423,10 +511,14 @@ enum FileSorter {
         let r = rhs.drop(while: { $0 == "0" })
         if l.count != r.count { return l.count < r.count ? -1 : 1 }
         if l.isEmpty && r.isEmpty { return 0 }
-        let ls = String(l)
-        let rs = String(r)
-        if ls == rs { return 0 }
-        return ls < rs ? -1 : 1
+        var li = l.startIndex
+        var ri = r.startIndex
+        while li < l.endIndex {
+            if l[li] != r[ri] { return l[li] < r[ri] ? -1 : 1 }
+            li = l.index(after: li)
+            ri = r.index(after: ri)
+        }
+        return 0
     }
 }
 

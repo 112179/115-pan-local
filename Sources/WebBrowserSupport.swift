@@ -116,6 +116,16 @@ struct WebSiteMetadata: Sendable {
 }
 
 enum WebSiteMetadataFetcher {
+    private static let titleRegex = try? NSRegularExpression(pattern: "<title[^>]*>([\\s\\S]*?)</title>",
+                                                             options: [.caseInsensitive])
+    private static let whitespaceRegex = try? NSRegularExpression(pattern: "\\s+")
+    private static let linkTagRegex = try? NSRegularExpression(pattern: "<link\\b[^>]*>",
+                                                               options: [.caseInsensitive])
+    private static let relAttrRegex = try? NSRegularExpression(pattern: "\\brel\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
+                                                               options: [.caseInsensitive])
+    private static let hrefAttrRegex = try? NSRegularExpression(pattern: "\\bhref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
+                                                                options: [.caseInsensitive])
+
     static func fetch(url: URL) async -> WebSiteMetadata {
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
@@ -131,22 +141,27 @@ enum WebSiteMetadataFetcher {
     }
 
     static func parse(html: String, baseURL: URL) -> WebSiteMetadata {
-        let title = firstGroup(pattern: "<title[^>]*>([\\s\\S]*?)</title>",
-                               in: html,
-                               options: [.caseInsensitive])?
+        let title = firstGroup(regex: titleRegex, in: html)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var name: String?
         if let title, !title.isEmpty {
-            let cleaned = decodeEntities(title.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression))
+            let collapsed: String
+            if let ws = whitespaceRegex {
+                let range = NSRange(location: 0, length: title.utf16.count)
+                collapsed = ws.stringByReplacingMatches(in: title, options: [], range: range, withTemplate: " ")
+            } else {
+                collapsed = title
+            }
+            let cleaned = decodeEntities(collapsed)
             name = cleaned.count > 60 ? String(cleaned.prefix(60)) : cleaned
         }
 
         var iconCandidates: [(priority: Int, href: String)] = []
-        let linkTags = allMatches(pattern: "<link\\b[^>]*>", in: html, options: [.caseInsensitive])
+        let linkTags = allMatches(regex: linkTagRegex, in: html)
         for tag in linkTags {
-            let rel = (attribute("rel", in: tag) ?? "").lowercased()
+            let rel = (attribute(regex: relAttrRegex, in: tag) ?? "").lowercased()
             guard rel.contains("icon") else { continue }
-            guard let href = attribute("href", in: tag), !href.isEmpty else { continue }
+            guard let href = attribute(regex: hrefAttrRegex, in: tag), !href.isEmpty else { continue }
             let priority: Int
             if rel == "icon" || rel == "shortcut icon" {
                 priority = 0
@@ -170,31 +185,26 @@ enum WebSiteMetadataFetcher {
         return WebSiteMetadata(name: name, iconURL: iconURLString)
     }
 
-    private static func firstGroup(pattern: String,
-                                   in text: String,
-                                   options: NSRegularExpression.Options = []) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
+    private static func firstGroup(regex: NSRegularExpression?, in text: String) -> String? {
+        guard let regex else { return nil }
+        let range = NSRange(location: 0, length: text.utf16.count)
         guard let match = regex.firstMatch(in: text, options: [], range: range),
               match.numberOfRanges > 1,
               let r = Range(match.range(at: 1), in: text) else { return nil }
         return String(text[r])
     }
 
-    private static func allMatches(pattern: String,
-                                   in text: String,
-                                   options: NSRegularExpression.Options = []) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return [] }
-        let range = NSRange(text.startIndex..., in: text)
+    private static func allMatches(regex: NSRegularExpression?, in text: String) -> [String] {
+        guard let regex else { return [] }
+        let range = NSRange(location: 0, length: text.utf16.count)
         return regex.matches(in: text, options: [], range: range).compactMap { match in
             Range(match.range, in: text).map { String(text[$0]) }
         }
     }
 
-    private static func attribute(_ name: String, in tag: String) -> String? {
-        let pattern = "\\b" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-        let range = NSRange(tag.startIndex..., in: tag)
+    private static func attribute(regex: NSRegularExpression?, in tag: String) -> String? {
+        guard let regex else { return nil }
+        let range = NSRange(location: 0, length: tag.utf16.count)
         guard let match = regex.firstMatch(in: tag, options: [], range: range) else { return nil }
         for idx in 1..<match.numberOfRanges {
             if let r = Range(match.range(at: idx), in: tag) {

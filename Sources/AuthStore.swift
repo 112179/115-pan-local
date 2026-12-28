@@ -48,6 +48,14 @@ enum Keychain {
 @MainActor
 final class AuthStore: ObservableObject {
     @Published private(set) var cookie: String
+    private(set) var userId: String = ""
+    /// 账号隔离键：`"pan115local.account:" + UID` 的 SHA-256 摘要（取前 16 字节十六进制）。
+    /// 稳定（同一账号每次登录都相同）、不可逆、不含明文 UID / Cookie / 会话标识。未登录返回空字符串。
+    private(set) var accountKey: String = ""
+    /// 兼容 TasksView 既有 TaskCompletionStore 存储桶的账号摘要（仅对 UID 做 SHA-256，无前缀）。
+    private(set) var taskAccountKey: String = ""
+    /// 目录内存缓存使用的账号指纹（AccountFingerprint）。
+    private(set) var directoryAccountKey: String = ""
 
     /// 账号隔离键在 UserDefaults 里的键名；播放历史等本地数据用它做命名空间（见 `PlaybackHistoryStore`）
     static let accountKeyDefaultsKey = "auth.accountKey"
@@ -66,13 +74,6 @@ final class AuthStore: ObservableObject {
         syncAccountKey()
     }
 
-    /// 账号隔离键：UID 的 SHA-256 摘要（取前 16 字节十六进制）。
-    /// 稳定（同一账号每次登录都相同）、不可逆、不含明文 UID / Cookie / 会话标识，可安全用作
-    /// UserDefaults 键后缀。未登录返回空字符串。
-    var accountKey: String {
-        Self.accountKey(uid: api.userId)
-    }
-
     /// 由 UID 派生账号隔离键（纯函数，便于测试）
     nonisolated static func accountKey(uid: String) -> String {
         let trimmed = uid.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -81,14 +82,26 @@ final class AuthStore: ObservableObject {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// 由 UID 派生任务完成时间存储桶键（保持与旧版 TasksView 哈希输入完全一致，确保既有记录不丢失）
+    nonisolated static func taskAccountKey(uid: String) -> String {
+        let trimmed = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let digest = SHA256.hash(data: Data(trimmed.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// 把当前登录态的账号隔离键写进 UserDefaults（只写摘要，不写 Cookie 明文），
     /// 并让播放历史按新账号重新加载；退出登录时清掉该键，避免下一个账号看到上一位用户的历史。
     private func syncAccountKey() {
-        let key = accountKey
-        if key.isEmpty {
+        let uid = cookie.isEmpty ? "" : API115(cookie: cookie).userId
+        userId = uid
+        accountKey = Self.accountKey(uid: uid)
+        taskAccountKey = Self.taskAccountKey(uid: uid)
+        directoryAccountKey = cookie.isEmpty ? "" : AccountFingerprint.key(forCookie: cookie)
+        if accountKey.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.accountKeyDefaultsKey)
         } else {
-            UserDefaults.standard.set(key, forKey: Self.accountKeyDefaultsKey)
+            UserDefaults.standard.set(accountKey, forKey: Self.accountKeyDefaultsKey)
         }
         PlaybackHistoryStore.shared.reload()
     }
@@ -98,8 +111,7 @@ final class AuthStore: ObservableObject {
     var api: API115 { API115(cookie: cookie) }
 
     var accountName: String {
-        let uid = api.userId
-        return uid.isEmpty ? "已登录" : "UID \(uid)"
+        userId.isEmpty ? "已登录" : "UID \(userId)"
     }
 
     /// 只用于诊断，不泄露具体值

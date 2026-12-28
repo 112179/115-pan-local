@@ -102,9 +102,11 @@ final class DebugLog: @unchecked Sendable {
 
     private static let maxLogs = 2000
     private static let maxAPI = 300
+    private static let trimSlack = 100
     private static let maxTasks = 6
     private static let maxOrientations = 200
     private static let maxPlayers = 5
+    private static let linkRegex = try? NSRegularExpression(pattern: "https?://\\S+")
 
     private static let maxLogMessageChars = 1000
     private static let maxErrorChars = 200
@@ -131,7 +133,7 @@ final class DebugLog: @unchecked Sendable {
                                   message: Self.truncate(message, to: Self.maxLogMessageChars))
         lock.lock()
         logs.append(entry)
-        if logs.count > Self.maxLogs {
+        if logs.count > Self.maxLogs + Self.trimSlack {
             logs.removeFirst(logs.count - Self.maxLogs)
         }
         lock.unlock()
@@ -161,7 +163,7 @@ final class DebugLog: @unchecked Sendable {
                                     })
         lock.lock()
         api.append(record)
-        if api.count > Self.maxAPI {
+        if api.count > Self.maxAPI + Self.trimSlack {
             api.removeFirst(api.count - Self.maxAPI)
         }
         lock.unlock()
@@ -405,8 +407,8 @@ final class DebugLog: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return [
-            "logs": logs.count,
-            "apiEvents": api.count,
+            "logs": min(logs.count, Self.maxLogs),
+            "apiEvents": min(api.count, Self.maxAPI),
             "taskSnapshots": tasks.count,
             "orientationEvents": orientations.count,
             "playerSessions": players.count,
@@ -427,8 +429,8 @@ final class DebugLog: @unchecked Sendable {
     /// 把文本里的 http(s) 链接整体替换成 `<url>`，避免直链落进诊断数据
     static func redactLinks(_ text: String) -> String {
         guard text.contains("http://") || text.contains("https://") else { return text }
-        guard let regex = try? NSRegularExpression(pattern: "https?://\\S+") else { return text }
-        let range = NSRange(text.startIndex..., in: text)
+        guard let regex = Self.linkRegex else { return text }
+        let range = NSRange(location: 0, length: text.utf16.count)
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "<url>")
     }
 }

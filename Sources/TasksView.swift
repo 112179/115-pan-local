@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import CryptoKit
 
 // MARK: - DirectTask 适配纯逻辑模型
 
@@ -379,14 +378,9 @@ struct TasksView: View {
 
     private var sessionKey: String { accountKey }
 
-    /// 账号标识：115 UID 的 SHA256 短摘要（只用于本地存储桶名，不落盘任何 UID/凭据原文）。
-    /// 不同 UID 不会因为 `_R2_…` 尾段相同而撞桶；未登录时为空串（单独的匿名桶）。
+    /// 账号标识：直接使用 AuthStore 缓存的 115 UID SHA256 短摘要（无前缀，兼容既有 TaskCompletionStore 存储桶）。
     private var accountKey: String {
-        guard auth.isLoggedIn else { return "" }
-        let uid = auth.api.userId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !uid.isEmpty else { return "" }
-        let digest = SHA256.hash(data: Data(uid.utf8))
-        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        auth.isLoggedIn ? auth.taskAccountKey : ""
     }
 
     /// 旧版本（本分支早期构建）曾用 `uidSuffix` 作为存储桶名：仅用于把那种 scoped 记录迁移到摘要桶
@@ -397,8 +391,9 @@ struct TasksView: View {
     }
 
     private var filteredTasks: [DirectTask] {
-        guard !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return list.items }
-        return list.items.filter { TaskFilter.matches(name: $0.name, query: filterQuery) }
+        let normalized = TaskFilter.normalize(filterQuery)
+        guard !normalized.isEmpty else { return list.items }
+        return list.items.filter { TaskFilter.matches(name: $0.name, normalizedQuery: normalized) }
     }
 
     private var plannedDeleteCount: Int {

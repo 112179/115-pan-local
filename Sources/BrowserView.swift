@@ -42,6 +42,30 @@ enum FileKind: String {
     }
 }
 
+enum FileSizeText {
+    private static let units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"]
+
+    /// 轻量纯算术文件大小格式化（十进制 1000 进制，对齐 ByteCountFormatter .file 风格，避免每行创建 formatter 实例）。
+    static func format(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "0 B" }
+        if bytes < 1000 { return "\(bytes) B" }
+        var value = Double(bytes)
+        var unitIndex = 0
+        while value >= 1000 && unitIndex < units.count - 1 {
+            value /= 1000
+            unitIndex += 1
+        }
+        switch unitIndex {
+        case 1:
+            return value < 10 ? String(format: "%.1f KB", value) : String(format: "%.0f KB", value)
+        case 2:
+            return String(format: "%.1f MB", value)
+        default:
+            return String(format: "%.2f %@", value, units[unitIndex])
+        }
+    }
+}
+
 extension DirectFile {
     // 只新增计算属性：DirectFile 的存储字段、Decodable 合成初始化器和 parseFiles 的字段映射
     //（fid/n/pc/sha/s/ico…）都保持原样，已有解析结果完全兼容。
@@ -61,8 +85,7 @@ extension DirectFile {
 
     /// 小写扩展名（不含点），无扩展名时为空串
     var fileExtension: String {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed as NSString).pathExtension.lowercased()
+        DirectFile.lowercaseExtension(of: name)
     }
 
     var isAudio: Bool {
@@ -313,20 +336,21 @@ struct BrowserList: View {
     // MARK: 搜索结果 Section
 
     private var searchResultSection: some View {
-        Section {
-            searchResultRows
+        let items = visibleItems
+        return Section {
+            searchResultRows(items)
         } header: {
             Text(DirectoryListNotice.searchHeader(mode: sortMode,
-                                                  shown: visibleItems.count,
+                                                  shown: items.count,
                                                   total: searchListing.total))
         } footer: {
-            searchResultFooter
+            searchResultFooter(items)
         }
     }
 
     @ViewBuilder
-    private var searchResultRows: some View {
-        ForEach(visibleItems) { item in
+    private func searchResultRows(_ items: [DirectFile]) -> some View {
+        ForEach(items) { item in
             row(for: item)
         }
         if searchListing.hasMore {
@@ -338,8 +362,8 @@ struct BrowserList: View {
     }
 
     @ViewBuilder
-    private var searchResultFooter: some View {
-        if searchListing.hasLoadedOnce && !visibleItems.isEmpty {
+    private func searchResultFooter(_ items: [DirectFile]) -> some View {
+        if searchListing.hasLoadedOnce && !items.isEmpty {
             Text(searchSummaryText)
         }
     }
@@ -347,18 +371,19 @@ struct BrowserList: View {
     // MARK: 目录 Section
 
     private var directorySection: some View {
-        Section {
-            directoryRows
+        let items = visibleItems
+        return Section {
+            directoryRows(items)
         } header: {
-            directoryHeader
+            directoryHeader(items)
         } footer: {
-            directoryFooter
+            directoryFooter(items)
         }
     }
 
     @ViewBuilder
-    private var directoryRows: some View {
-        ForEach(visibleItems) { item in
+    private func directoryRows(_ items: [DirectFile]) -> some View {
+        ForEach(items) { item in
             row(for: item)
         }
         if listing.hasMore {
@@ -370,16 +395,20 @@ struct BrowserList: View {
     }
 
     @ViewBuilder
-    private var directoryHeader: some View {
+    private func directoryHeader(_ items: [DirectFile]) -> some View {
         if listing.hasLoadedOnce && !listing.items.isEmpty {
-            Text(visibleItems.isEmpty ? "当前筛选下没有已加载的项目" : "显示 \(visibleItems.count) 项")
+            Text(items.isEmpty ? "当前筛选下没有已加载的项目" : "显示 \(items.count) 项")
         }
     }
 
     @ViewBuilder
-    private var directoryFooter: some View {
+    private func directoryFooter(_ items: [DirectFile]) -> some View {
         if listing.hasLoadedOnce {
-            Text(listingSummaryText)
+            Text(DirectoryListNotice.summary(mode: sortMode,
+                                             loaded: listing.items.count,
+                                             visible: items.count,
+                                             filtered: filter != .all,
+                                             total: listing.total))
         }
     }
 
@@ -468,7 +497,7 @@ struct BrowserList: View {
 
     private var selectionToolbarItem: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            if selectionMode || !visibleItems.isEmpty {
+            if selectionMode || hasVisibleItems {
                 Button(selectionMode ? "完成" : "多选") {
                     toggleSelectionMode()
                 }
@@ -735,9 +764,9 @@ struct BrowserList: View {
 
     // MARK: - 派生状态
 
-    /// 账号指纹（Cookie 的不可逆摘要）：用于内存缓存隔离，不保存、不打印 Cookie 本身
+    /// 账号指纹（Cookie 的不可逆摘要）：直接复用 AuthStore 缓存值，用于内存缓存隔离
     private var accountKey: String {
-        AccountFingerprint.key(forCookie: auth.cookie)
+        auth.directoryAccountKey
     }
 
     /// 进入目录 / 切换账号时触发自动初载
@@ -749,9 +778,30 @@ struct BrowserList: View {
         loadingGeneration != nil
     }
 
+    private var currentSourceItems: [DirectFile] {
+        searchActive ? searchListing.items : listing.items
+    }
+
+    private func matchesFilter(_ item: DirectFile) -> Bool {
+        switch filter {
+        case .all: return true
+        case .video: return item.isVideo
+        case .folder: return item.isDir
+        }
+    }
+
+    private var hasVisibleItems: Bool {
+        currentSourceItems.contains(where: matchesFilter)
+    }
+
+    private var visibleItemCount: Int {
+        if filter == .all { return currentSourceItems.count }
+        return currentSourceItems.reduce(0) { $0 + (matchesFilter($1) ? 1 : 0) }
+    }
+
     /// 当前显示（筛选 + 排序）的项目。排序永远只作用于已加载到本地的项目。
     private var visibleItems: [DirectFile] {
-        let source = searchActive ? searchListing.items : listing.items
+        let source = currentSourceItems
         let filtered: [DirectFile]
         switch filter {
         case .all: filtered = source
@@ -759,6 +809,20 @@ struct BrowserList: View {
         case .folder: filtered = source.filter { $0.isDir }
         }
         return FileSorter.sorted(filtered, by: sortMode)
+    }
+
+    private func prewarmPlayerIfNeeded(delayed: Bool) {
+        guard !AetherPlayerViewController.hasPrewarmed else { return }
+        Task(priority: .utility) {
+            if delayed {
+                if RuntimeEnvironment.isContainer {
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                } else {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+            }
+            await AetherPlayerViewController.prewarm()
+        }
     }
 
     // MARK: - 继续观看 / 播放历史（仅本地，和目录列表完全独立）
@@ -968,6 +1032,9 @@ struct BrowserList: View {
             // 缓存命中的回调同样要过 generation 检查，避免覆盖更新的结果
             if listing.applyCached(cached, generation: generation) {
                 error = nil
+                if listing.items.contains(where: { $0.isPlayable }) {
+                    prewarmPlayerIfNeeded(delayed: true)
+                }
             }
             finishReset(generation)
             return
@@ -989,6 +1056,9 @@ struct BrowserList: View {
                                             total: listing.total,
                                             serverOffset: listing.serverOffset)
                 error = nil
+                if listing.items.contains(where: { $0.isPlayable }) {
+                    prewarmPlayerIfNeeded(delayed: true)
+                }
             }
             finishReset(generation)
         } catch {
@@ -1024,6 +1094,9 @@ struct BrowserList: View {
             let page = DirectoryPageResult(items: result.items, total: result.total)
             if listing.apply(page: page, generation: generation, reset: false, requestedOffset: offset) {
                 error = nil
+                if result.items.contains(where: { $0.isPlayable }) {
+                    prewarmPlayerIfNeeded(delayed: true)
+                }
             }
             finishLoadMore(generation)
         } catch {
@@ -1267,12 +1340,13 @@ struct BrowserList: View {
     }
 
     private func toggleSelectAllVisible() {
-        let ids = Set(visibleItems.map(\.id))
+        let items = currentSourceItems.filter(matchesFilter)
+        let ids = Set(items.map(\.id))
         let allSelected = !ids.isEmpty && ids.allSatisfy { selectedItems[$0] != nil }
         if allSelected {
             for id in ids { selectedItems.removeValue(forKey: id) }
         } else {
-            for item in visibleItems { selectedItems[item.id] = item }
+            for item in items { selectedItems[item.id] = item }
         }
     }
 
@@ -1289,16 +1363,17 @@ struct BrowserList: View {
     }
 
     private var batchBar: some View {
-        VStack(spacing: 8) {
+        let count = visibleItemCount
+        return VStack(spacing: 8) {
             HStack {
                 Text("已选 \(selectedItems.count) 项")
                     .font(.footnote.weight(.medium))
                 Spacer()
-                Button(selectedItems.count == visibleItems.count && !visibleItems.isEmpty ? "取消全选" : "全选") {
+                Button(selectedItems.count == count && count > 0 ? "取消全选" : "全选") {
                     toggleSelectAllVisible()
                 }
                 .font(.footnote)
-                .disabled(visibleItems.isEmpty)
+                .disabled(count == 0)
             }
             HStack(spacing: 0) {
                 batchActionButton(title: allSelectedFavorited ? "取消收藏" : "收藏",
@@ -1377,6 +1452,7 @@ struct BrowserList: View {
 
     private func resolve(_ item: DirectFile) {
         guard !resolving else { return }
+        prewarmPlayerIfNeeded(delayed: false)
         resolving = true
         resolvingName = item.name
         error = nil
@@ -1475,6 +1551,7 @@ struct BrowserList: View {
             playbackError = "「\(entry.title)」缺少 pickcode，无法解析播放地址"
             return
         }
+        prewarmPlayerIfNeeded(delayed: false)
         resolving = true
         resolvingName = entry.title
         error = nil
@@ -1536,8 +1613,7 @@ struct FileRow: View {
     }
 
     private var detailText: String {
-        let size = ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file)
-        return "\(item.kind.label) · \(size)"
+        "\(item.kind.label) · \(FileSizeText.format(item.size))"
     }
 }
 
@@ -1554,7 +1630,7 @@ struct FileActionSheet: View {
     @State private var feedback: String?
 
     private var sizeText: String {
-        ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file)
+        FileSizeText.format(item.size)
     }
 
     private var pickcodeOrID: String {

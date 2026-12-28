@@ -421,10 +421,18 @@ final class AetherPlayerViewController: UIViewController {
 
     // MARK: - 启动预热
 
-    /// App 启动时预热引擎：提前创建单例并编译杜比视界双层合成的 Metal 管线，
-    /// 让第一次点开视频时不必再等这些一次性开销。可重复调用。
+    /// 预热播放引擎：提前创建单例并编译杜比视界双层合成的 Metal 管线，
+    /// 让第一次点开视频时不必再等这些一次性开销。严格幂等，最多执行一次。
+    @MainActor
+    private static var didPrewarm = false
+
+    @MainActor
+    static var hasPrewarmed: Bool { didPrewarm }
+
     @MainActor
     static func prewarm() async {
+        guard !didPrewarm else { return }
+        didPrewarm = true
         _ = PlaybackEngine.shared
         _ = await AetherEngine.prewarmDualLayerDolbyVision()
     }

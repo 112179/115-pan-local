@@ -63,6 +63,7 @@ enum Cipher115 {
     /// 整串一次性算会得到乱码（真实响应通常 2 块以上）。
     static func rsaPublicOp(_ data: [UInt8], blockSize: Int = 128) -> [UInt8] {
         var out: [UInt8] = []
+        out.reserveCapacity(data.count)
         var index = 0
         while index < data.count {
             let end = min(index + blockSize, data.count)
@@ -82,6 +83,8 @@ enum Cipher115 {
         var out: [UInt8] = []
         var index = 0
         let chunkSize = blockSize - 11
+        let blockCount = data.isEmpty ? 0 : (data.count + chunkSize - 1) / chunkSize
+        out.reserveCapacity(blockCount * blockSize)
         while index < data.count {
             let end = min(index + chunkSize, data.count)
             let chunk = Array(data[index..<end])
@@ -175,6 +178,7 @@ enum Cipher115 {
 
     static func lz4Decompress(_ data: [UInt8]) -> [UInt8] {
         var out: [UInt8] = []
+        out.reserveCapacity(data.count * 2)
         var index = 0
         while index + 2 <= data.count {
             let length = Int(data[index]) | (Int(data[index + 1]) << 8)
@@ -188,6 +192,7 @@ enum Cipher115 {
 
     private static func lz4BlockDecompress(_ src: [UInt8]) -> [UInt8] {
         var out: [UInt8] = []
+        out.reserveCapacity(src.count * 2)
         var index = 0
 
         while index < src.count {
@@ -237,16 +242,24 @@ enum Cipher115 {
         aesEncrypt(Array(text.utf8) + [0x26])
     }
 
+    private static func looksLikeJSON(_ bytes: [UInt8]) -> Bool {
+        for byte in bytes {
+            if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D { continue }
+            return byte == 0x7B || byte == 0x5B
+        }
+        return false
+    }
+
     /// 响应体：可能是明文 JSON，也可能是 AES（+ LZ4）
     static func decryptBody(_ data: [UInt8]) -> [UInt8]? {
         // 1) 先按明文 JSON 试
-        if (try? JSONSerialization.jsonObject(with: Data(data))) != nil {
+        if looksLikeJSON(data), (try? JSONSerialization.jsonObject(with: Data(data))) != nil {
             return data
         }
         // 2) AES 解密；有些响应不压缩
         let decrypted = aesDecrypt(data)
         guard !decrypted.isEmpty else { return nil }
-        if (try? JSONSerialization.jsonObject(with: Data(decrypted))) != nil {
+        if looksLikeJSON(decrypted), (try? JSONSerialization.jsonObject(with: Data(decrypted))) != nil {
             return decrypted
         }
         // 3) 标准情况：AES + LZ4
@@ -285,6 +298,7 @@ enum Cipher115 {
 extension Array where Element == UInt8 {
     init(hex: String) {
         var bytes: [UInt8] = []
+        bytes.reserveCapacity((hex.count + 1) / 2)
         var index = hex.startIndex
         while index < hex.endIndex {
             let next = hex.index(index, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
