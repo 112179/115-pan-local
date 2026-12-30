@@ -191,10 +191,10 @@ final class PlayerWindowController {
         !(InterfacePreview.active && InterfacePreview.screen != "landscape")
     }
 
-    /// 容器环境降级为 `fullScreenCover` + 全局 `AppDelegate.orientationLock`（保留全部 HPlayer 播放内核与 UI）。
-    /// 支持通过 UserDefaults `"player.useFullScreenCover"` 手动强制启用。
+    /// 统一采用 v1.10.9 验证通过的 fullScreenCover + PlayerOrientation 动态方向锁，
+    /// 不依赖 RuntimeEnvironment 环境变量猜测（仅保留隐藏 opt-in 键供排查对照）。
     nonisolated static var usesFullScreenCover: Bool {
-        RuntimeEnvironment.isContainer || UserDefaults.standard.bool(forKey: "player.useFullScreenCover")
+        !UserDefaults.standard.bool(forKey: "player.useSeparateWindow")
     }
 
     private func activeScene() -> UIWindowScene? {
@@ -302,16 +302,8 @@ final class PlayerWindowController {
 
     /// 播放页里的「横屏 / 竖屏」按钮
     func setLandscape(_ landscape: Bool) {
-        if window == nil, inWindowSessionActive {
-            guard let scene = activeScene() else { return }
-            let now = Date()
-            guard now.timeIntervalSince(lastManualToggleAt) > 0.35 else { return }
-            lastManualToggleAt = now
-            applyInWindowOrientation(
-                landscape ? Self.preferredLandscape() : .portrait,
-                allowed: landscape ? .landscape : .portrait,
-                in: scene
-            )
+        if window == nil {
+            PlayerOrientation.setLandscape(landscape)
             return
         }
         guard let window, !closing, let scene = window.windowScene else { return }
@@ -326,15 +318,14 @@ final class PlayerWindowController {
         requestOrientation(landscape ? Self.preferredLandscape() : .portrait, in: scene)
     }
 
-    // MARK: 容器降级：fullScreenCover + 全局 orientationLock（Plan B）
+    // MARK: 默认路径：fullScreenCover + PlayerOrientation（复用 v1.10.9）
 
     /// 进入 `fullScreenCover` 播放会话：保留全部 HPlayer 播放内核与 UI，
-    /// 仅由主窗口 + 全局 `AppDelegate.orientationLock` 驱动旋转。
+    /// 方向控制直接委托给 v1.10.9 已验证的 `PlayerOrientation`。
     func enterInWindowPlayback(landscape: Bool) {
         abandonExit()
         inWindowSessionActive = true
         inWindowSessionID += 1
-        let session = inWindowSessionID
         blackCutAt = nil
         pendingDebug = []
         log = []
@@ -343,90 +334,34 @@ final class PlayerWindowController {
         beginInWindowDeviceOrientation()
         startWatchdog()
 
-        guard let scene = activeScene() else {
-            AppDelegate.orientationLock = .portrait
-            debug("打开(cover) 无可用场景")
-            return
-        }
-        debug("打开(cover) 横屏=\(landscape) 设备方向=\(UIDevice.current.orientation.rawValue) 场景方向=\(scene.effectiveGeometry.interfaceOrientation.rawValue)")
-
-        // 延迟 ~60ms 等 fullScreenCover 的 UIHostingController 挂载到主窗 VC 链后再请求转屏，
-        // 避免底层首页在 cover 尚未铺满前提前旋转。
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 60_000_000)
-            guard let self, self.inWindowSessionActive, self.inWindowSessionID == session,
-                  self.window == nil, let currentScene = self.activeScene() else { return }
-            self.applyInWindowOrientation(
-                landscape ? Self.preferredLandscape() : .portrait,
-                allowed: landscape ? .landscape : .portrait,
-                in: currentScene
-            )
-        }
-    }
-
-    private func applyInWindowOrientation(_ mask: UIInterfaceOrientationMask,
-                                          allowed: UIInterfaceOrientationMask,
-                                          in scene: UIWindowScene) {
-        syncOrientationLock(allowed, in: scene)
-        requestOrientation(mask, in: scene)
+        let sceneOri = activeScene()?.effectiveGeometry.interfaceOrientation.rawValue ?? -1
+        DebugLog.shared.recordOrientation(
+            "enter",
+            "mode=fullScreenCover isContainer=\(RuntimeEnvironment.isContainer) wantLandscape=\(landscape) scene=\(sceneOri)"
+        )
+        debug("打开(cover) isContainer=\(RuntimeEnvironment.isContainer) wantLandscape=\(landscape) scene=\(sceneOri)")
+        // 复刻 v1.10.9 LocalPlayerView.onAppear：先放开全方向，避免在 fullScreenCover 模态转场中途强发几何更新
+        PlayerOrientation.allowAll()
+        PlayerOrientation.matchDevice()
     }
 
     /// 退出 `fullScreenCover` 播放会话（幂等）：
     /// 可在 `willClose()`（提前在 310ms 淡出期间转回竖屏）与 `onDisappear`（兜底清理）中重复调用。
     func exitInWindowPlayback() {
         let wasActive = inWindowSessionActive
+        inWindowSessionActive = false
+        inWindowSessionID += 1
         if wasActive {
-            inWindowSessionActive = false
-            inWindowSessionID += 1
-            orientationRound += 1
             watchdog?.cancel()
             watchdog = nil
             endInWindowDeviceOrientation()
         }
         // 仍有独立 PlayerWindow（或退场黑屏窗口）接管方向时，不越权改动全局锁
         guard window == nil, exitingWindow == nil else { return }
-        let scene = activeScene()
-        let needResetLock = AppDelegate.orientationLock != .portrait
-        let sceneIsLandscape = scene?.effectiveGeometry.interfaceOrientation.isLandscape ?? false
-        guard wasActive || needResetLock || sceneIsLandscape else { return }
-
-        AppDelegate.orientationLock = .portrait
-        if let scene {
-            refreshAllControllers(in: scene)
-            if sceneIsLandscape || wasActive {
-                let session = inWindowSessionID
-                debug("关闭(cover)：恢复竖屏")
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { [weak self] error in
-                    let msg = error.localizedDescription
-                    Task { @MainActor in
-                        guard let self, self.inWindowSessionID == session,
-                              !self.inWindowSessionActive,
-                              self.window == nil, self.exitingWindow == nil,
-                              AppDelegate.orientationLock == .portrait else { return }
-                        Self.attemptLegacyOrientationFallback(.portrait)
-                        self.debug("关闭(cover) 竖屏请求被拒绝，触发 KVC 兜底：\(msg)")
-                        DebugLog.shared.recordOrientation("cover_exit_error", msg)
-                    }
-                }
-                if sceneIsLandscape {
-                    // 部分容器可能静默忽略 requestGeometryUpdate 而不回调 error；350ms 后仍在横屏则补试一次 + KVC 兜底
-                    Task { @MainActor [weak self, weak scene] in
-                        try? await Task.sleep(nanoseconds: 350_000_000)
-                        guard let self, let scene,
-                              self.inWindowSessionID == session,
-                              !self.inWindowSessionActive,
-                              self.window == nil, self.exitingWindow == nil,
-                              AppDelegate.orientationLock == .portrait,
-                              scene.effectiveGeometry.interfaceOrientation.isLandscape else { return }
-                        self.refreshAllControllers(in: scene)
-                        scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
-                        Self.attemptLegacyOrientationFallback(.portrait)
-                        self.debug("关闭(cover) 仍处横屏，补发竖屏+KVC兜底")
-                        DebugLog.shared.recordOrientation("cover_exit_retry", "still landscape after 350ms")
-                    }
-                }
-            }
-        }
+        let needForce = PlayerOrientation.isLandscape
+        guard wasActive || needForce || AppDelegate.orientationLock != .portrait else { return }
+        DebugLog.shared.recordOrientation("exit", "forcePortrait=\(needForce)")
+        PlayerOrientation.apply(.portrait, force: needForce)
     }
 
     private func beginInWindowDeviceOrientation() {
@@ -468,8 +403,8 @@ final class PlayerWindowController {
     /// - 竖屏：先把主窗口放回来，播放页整页淡出时露出的就是它。
     @discardableResult
     func willClose() -> Bool {
-        if window == nil, inWindowSessionActive {
-            // fullScreenCover 模式：立刻切回竖屏并取消挂起的横屏重试；
+        if window == nil {
+            // fullScreenCover 模式：委托 PlayerOrientation 切回竖屏；
             // 返回 false 让播放页走 310ms 淡出遮挡转竖屏后再 dismiss()，与 v1.10.9 时序一致。
             exitInWindowPlayback()
             return false

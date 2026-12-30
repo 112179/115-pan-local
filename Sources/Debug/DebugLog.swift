@@ -266,15 +266,18 @@ final class DebugLog: @unchecked Sendable {
     // MARK: 横屏事件
 
     func recordOrientation(_ action: String, _ detail: String) {
+        let truncated = Self.truncate(detail, to: Self.maxOrientationDetailChars)
         let event = DebugOrientationEvent(time: Date().timeIntervalSince1970,
                                           action: action,
-                                          detail: Self.truncate(detail, to: Self.maxOrientationDetailChars))
+                                          detail: truncated)
         lock.lock()
         orientations.append(event)
         if orientations.count > Self.maxOrientations {
             orientations.removeFirst(orientations.count - Self.maxOrientations)
         }
         lock.unlock()
+        // 同步写入通用诊断日志，使「设置 → 日志查询」直接可见并可一键复制/分享
+        log("orientation", "[\(action)] \(truncated)")
     }
 
     // MARK: 播放器会话

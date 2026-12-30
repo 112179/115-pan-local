@@ -321,7 +321,7 @@ struct PlaybackControlsView: View {
     @State private var busyTask: Task<Void, Never>?
     @StateObject private var diagnosticsCopier = CopyFeedback()
     /// 播放器窗口当前是不是横屏（给状态栏和系统手势用，它们在 GeometryReader 外面）
-    @State private var isLandscapeWindow = PlayerWindowController.startsInLandscape
+    @State private var isLandscapeWindow = !PlayerWindowController.usesFullScreenCover && PlayerWindowController.startsInLandscape
     /// 正在柔和关闭：整个播放页淡出并轻轻缩小
     @State private var closeFade = false
     @State private var infoTab: PlayerInfoTab = .intro
