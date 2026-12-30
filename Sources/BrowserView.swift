@@ -811,20 +811,6 @@ struct BrowserList: View {
         return FileSorter.sorted(filtered, by: sortMode)
     }
 
-    private func prewarmPlayerIfNeeded(delayed: Bool) {
-        guard !AetherPlayerViewController.hasPrewarmed else { return }
-        Task(priority: .utility) {
-            if delayed {
-                if RuntimeEnvironment.isContainer {
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                } else {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                }
-            }
-            await AetherPlayerViewController.prewarm()
-        }
-    }
-
     // MARK: - 继续观看 / 播放历史（仅本地，和目录列表完全独立）
 
     private var historyStore: PlaybackHistoryStore { .shared }
@@ -1033,7 +1019,6 @@ struct BrowserList: View {
             if listing.applyCached(cached, generation: generation) {
                 error = nil
                 if listing.items.contains(where: { $0.isPlayable }) {
-                    prewarmPlayerIfNeeded(delayed: true)
                 }
             }
             finishReset(generation)
@@ -1057,7 +1042,6 @@ struct BrowserList: View {
                                             serverOffset: listing.serverOffset)
                 error = nil
                 if listing.items.contains(where: { $0.isPlayable }) {
-                    prewarmPlayerIfNeeded(delayed: true)
                 }
             }
             finishReset(generation)
@@ -1095,7 +1079,6 @@ struct BrowserList: View {
             if listing.apply(page: page, generation: generation, reset: false, requestedOffset: offset) {
                 error = nil
                 if result.items.contains(where: { $0.isPlayable }) {
-                    prewarmPlayerIfNeeded(delayed: true)
                 }
             }
             finishLoadMore(generation)
@@ -1452,7 +1435,6 @@ struct BrowserList: View {
 
     private func resolve(_ item: DirectFile) {
         guard !resolving else { return }
-        prewarmPlayerIfNeeded(delayed: false)
         resolving = true
         resolvingName = item.name
         error = nil
@@ -1508,7 +1490,6 @@ struct BrowserList: View {
             playbackError = "「\(entry.title)」缺少 pickcode，无法解析播放地址"
             return
         }
-        prewarmPlayerIfNeeded(delayed: false)
         resolving = true
         resolvingName = entry.title
         error = nil
