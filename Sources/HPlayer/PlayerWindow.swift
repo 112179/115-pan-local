@@ -154,6 +154,10 @@ final class PlayerWindowController {
     private var token: UUID?
     /// 每发起一轮转屏请求加一：旧一轮的重试看到编号变了就停下，不和新一轮（比如点了横竖屏按钮）打架。
     private var orientationRound = 0
+    /// 连点防抖：旋转动画期间 0.35s 内重复点横竖屏按钮只认第一次，防止来回错乱
+    private var lastManualToggleAt = Date.distantPast
+    /// 最近一次写入 DebugLog 的方向查询摘要，避免重复刷屏
+    private var lastLoggedQuery = ""
     /// 最近一次打开播放器的转屏过程和主线程卡顿，附在「复制播放诊断信息」里，真机排查不用开调试文字。
     private var log: [String] = []
     private var presentedAt = Date()
@@ -187,8 +191,14 @@ final class PlayerWindowController {
     }
 
     private func mainWindow(in scene: UIWindowScene?) -> UIWindow? {
-        scene?.windows.first { !($0 is PlayerWindow) && $0.windowLevel == .normal && !$0.isHidden }
-            ?? scene?.windows.first { !($0 is PlayerWindow) && $0.windowLevel == .normal }
+        let candidates = scene?.windows.filter { !($0 is PlayerWindow) && $0.windowLevel == .normal } ?? []
+        // 优先选当前 keyWindow 或 SwiftUI 宿主窗口，避免误选 Gnoix 容器的辅助/浮层窗口
+        return candidates.first { !$0.isHidden && $0.isKeyWindow }
+            ?? candidates.first {
+                !$0.isHidden && $0.rootViewController.map { String(describing: type(of: $0)).contains("UIHostingController") } == true
+            }
+            ?? candidates.first { !$0.isHidden }
+            ?? candidates.first
     }
 
     /// 弹出播放器窗口，返回这次弹出的标记（关闭时要带上）。
@@ -209,8 +219,10 @@ final class PlayerWindowController {
         blackCutAt = nil
         pendingDebug = []
         log = []
+        lastLoggedQuery = ""
         presentedAt = Date()
         guard let scene = activeScene() else {
+            AppDelegate.orientationLock = .portrait
             restoreMain()
             onDismissed()
             return nil
@@ -231,6 +243,8 @@ final class PlayerWindowController {
 
         let player = PlayerWindow(windowScene: scene)
         player.allowedOrientations = landscape ? .landscape : .portrait
+        AppDelegate.orientationLock = player.allowedOrientations
+        refreshAllControllers(in: scene)
         player.overrideUserInterfaceStyle = .dark
         player.backgroundColor = .clear
         // 窗口层级必须比主窗口高，同时保持透明：竖屏关闭时淡出会露出下面的页面
@@ -272,9 +286,14 @@ final class PlayerWindowController {
     /// 播放页里的「横屏 / 竖屏」按钮
     func setLandscape(_ landscape: Bool) {
         guard let window, !closing, let scene = window.windowScene else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastManualToggleAt) > 0.35 else { return }
+        lastManualToggleAt = now
+
         // 竖屏打开的播放器要转横屏时，主窗口还可见；它只支持竖屏，会让系统拒绝横屏请求。
         if landscape { hideMain(in: scene) }
-        window.allowedOrientations = landscape ? .landscape : .portrait
+        let allowed: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
+        syncOrientationLock(allowed, in: scene)
         requestOrientation(landscape ? Self.preferredLandscape() : .portrait, in: scene)
     }
 
@@ -368,8 +387,9 @@ final class PlayerWindowController {
         removeWindow(player)
         restoreMain()
         let main = mainWindow(in: scene)
+        AppDelegate.orientationLock = .portrait
+        if let scene { refreshAllControllers(in: scene) }
         main?.makeKey()
-        main?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
         scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
     }
 
@@ -408,7 +428,8 @@ final class PlayerWindowController {
         pauseAnimationsForExit()
         player.allowedOrientations = .portrait
         exit.orientations = .portrait
-        exit.setNeedsUpdateOfSupportedInterfaceOrientations()
+        AppDelegate.orientationLock = .portrait
+        refreshAllControllers(in: scene)
         closeNote("关动画，请求竖屏")
         debug("关闭：黑屏里转回竖屏")
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { [weak self] error in
@@ -448,17 +469,26 @@ final class PlayerWindowController {
         exitWatch?.cancel()
         exitWatch = nil
         let scene = player.windowScene
+        AppDelegate.orientationLock = .portrait
         UIView.performWithoutAnimation {
             restoreMain()
             let main = mainWindow(in: scene)
             main?.makeKey()
-            main?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            if let scene { refreshAllControllers(in: scene) }
             main?.layoutIfNeeded()
         }
         if let scene, scene.effectiveGeometry.interfaceOrientation.isLandscape {
-            // 系统没转过去（被拒绝）：补发一次竖屏请求
+            // 系统没转过去（被拒绝）：补发一次竖屏请求，失败时执行一次守卫 KVC 兜底
             closeNote("场景仍是横屏，补发竖屏请求")
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { [weak self] error in
+                let msg = error.localizedDescription
+                Task { @MainActor in
+                    guard let self, self.window == nil, self.exitingWindow == nil,
+                          AppDelegate.orientationLock == .portrait else { return }
+                    Self.attemptLegacyOrientationFallback(.portrait)
+                    self.closeNote("补发竖屏失败，触发 KVC 兜底 \(msg)")
+                }
+            }
         }
         let exit = player.rootViewController as? PlayerExitController
         let fadeAt = max(Date().addingTimeInterval(0.05), exitStartedAt.addingTimeInterval(Self.exitBlackHold))
@@ -575,6 +605,29 @@ final class PlayerWindowController {
         }
     }
 
+    /// 统一同步全局 orientationLock 与当前窗口允许方向，并刷新 scene 内所有窗口的 VC 方向缓存
+    private func syncOrientationLock(_ mask: UIInterfaceOrientationMask, in scene: UIWindowScene?) {
+        AppDelegate.orientationLock = mask
+        if let window { window.allowedOrientations = mask }
+        if let scene { refreshAllControllers(in: scene) }
+    }
+
+    private func refreshAllControllers(in scene: UIWindowScene) {
+        for w in scene.windows {
+            var controller = w.rootViewController
+            while let current = controller {
+                current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                if let nav = current as? UINavigationController, let top = nav.topViewController {
+                    top.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+                if let tab = current as? UITabBarController, let selected = tab.selectedViewController {
+                    selected.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+                controller = current.presentedViewController
+            }
+        }
+    }
+
     /// 请求系统把界面转到指定方向，开始新的一轮（旧一轮的重试随之停下）。
     private func requestOrientation(_ mask: UIInterfaceOrientationMask, in scene: UIWindowScene) {
         orientationRound += 1
@@ -589,23 +642,57 @@ final class PlayerWindowController {
     private func attemptOrientation(_ mask: UIInterfaceOrientationMask, in scene: UIWindowScene, round: Int, attempt: Int) {
         guard let target = window, round == orientationRound else { return }
         let wantLandscape = !mask.contains(.portrait)
-        host?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        let allowed: UIInterfaceOrientationMask = wantLandscape ? .landscape : .portrait
+
+        syncOrientationLock(allowed, in: scene)
         target.makeKey()
+
         if attempt == 0 {
-            debug("windows=\(scene.windows.map { "\(type(of: $0))\($0.isHidden ? "H" : "")\(Int($0.windowLevel.rawValue))\($0.isKeyWindow ? "K" : "")" }.joined(separator: ","))")
+            let desc = scene.windows.map {
+                "\(type(of: $0))\($0.isHidden ? "H" : "")\(Int($0.windowLevel.rawValue))\($0.isKeyWindow ? "K" : "")"
+            }.joined(separator: ",")
+            debug("windows=\(desc)")
+            DebugLog.shared.recordOrientation("windows", desc)
         }
-        debug("请求\(Self.name(mask)) #\(attempt) 窗口=\(Self.name(target.allowedOrientations))")
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { [weak self] error in
-            Task { @MainActor in self?.debug("系统拒绝 #\(attempt)：\(error.localizedDescription)") }
+
+        // 第 0–1 次用精确侧向（.landscapeRight / .landscapeLeft / .portrait）；
+        // 第 2 次起若仍未旋转，横屏改为宽掩码 .landscape 再试一次，规避部分环境对单向 mask 的限制
+        let requestMask: UIInterfaceOrientationMask = (wantLandscape && attempt >= 2 && attempt % 2 == 0) ? .landscape : mask
+        debug("请求\(Self.name(requestMask)) #\(attempt) lock=\(Self.name(AppDelegate.orientationLock)) 窗口=\(Self.name(target.allowedOrientations))")
+        DebugLog.shared.recordOrientation("request", "attempt=\(attempt) req=\(Self.name(requestMask)) lock=\(Self.name(AppDelegate.orientationLock))")
+
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: requestMask)) { [weak self] error in
+            let msg = error.localizedDescription
+            Task { @MainActor in
+                self?.debug("系统拒绝 #\(attempt)：\(msg)")
+                DebugLog.shared.recordOrientation("error", "attempt=\(attempt) \(msg)")
+            }
         }
+
+        // 仅在首轮 requestGeometryUpdate 失败后（attempt == 1 或 3）尝试旧式 KVC 兜底：
+        // 原生 iOS 16+ 上通常为无害 no-op，但在部分容器 hook / 兼容层可触发底层旋转链路。
+        if attempt == 1 || attempt == 3 {
+            Self.attemptLegacyOrientationFallback(mask)
+            debug("触发 KVC 兜底 #\(attempt) -> \(Self.name(mask))")
+            DebugLog.shared.recordOrientation("kvc", "attempt=\(attempt) target=\(Self.name(mask))")
+        }
+
         let delay: UInt64 = attempt < 2 ? 450_000_000 : 800_000_000
         Task { @MainActor [weak self, weak target] in
             try? await Task.sleep(nanoseconds: delay)
             // 期间窗口被关掉、换成了新的，或者又发起了新的一轮，就不再管这一轮
             guard let self, let target, self.window === target, round == self.orientationRound else { return }
-            let landscape = scene.effectiveGeometry.interfaceOrientation.isLandscape
+            let sceneLandscape = scene.effectiveGeometry.interfaceOrientation.isLandscape
+            let boundsLandscape = target.bounds.width > target.bounds.height
             self.debug("结果 #\(attempt) scene=\(scene.effectiveGeometry.interfaceOrientation.rawValue) 窗口=\(Int(target.bounds.width))×\(Int(target.bounds.height))")
-            if landscape == wantLandscape { self.revealWhenReady(); return }
+            DebugLog.shared.recordOrientation("check", "attempt=\(attempt) scene=\(scene.effectiveGeometry.interfaceOrientation.rawValue) bounds=\(Int(target.bounds.width))x\(Int(target.bounds.height))")
+
+            // 只有场景方向与窗口 bounds 均匹配目标方向时才算完成并结束重试
+            let satisfied = wantLandscape ? (sceneLandscape && boundsLandscape) : (!sceneLandscape && !boundsLandscape)
+            if satisfied {
+                self.revealWhenReady()
+                return
+            }
             if attempt == 2 {
                 // 先按当前方向显示，不让用户一直对着黑屏；后面转过去时画面会跟着转
                 self.debug("头 3 次没转成，先显示，继续重试")
@@ -618,6 +705,23 @@ final class PlayerWindowController {
                 self.reveal()
             }
         }
+    }
+
+    /// 守卫式 KVC 兜底：
+    /// Apple 定义中 UIInterfaceOrientation.landscapeRight.rawValue(3) == UIDeviceOrientation.landscapeLeft.rawValue(3)，
+    /// UIInterfaceOrientation.landscapeLeft.rawValue(4) == UIDeviceOrientation.landscapeRight.rawValue(4)，
+    /// 直接传入对应 UIInterfaceOrientation.rawValue 即可让界面对齐目标方向。
+    private static func attemptLegacyOrientationFallback(_ mask: UIInterfaceOrientationMask) {
+        let target: UIInterfaceOrientation
+        if mask.contains(.portrait) {
+            target = .portrait
+        } else if mask == .landscapeLeft {
+            target = .landscapeLeft
+        } else {
+            target = .landscapeRight
+        }
+        UIDevice.current.setValue(target.rawValue, forKey: "orientation")
+        UIViewController.attemptRotationToDeviceOrientation()
     }
 
     private static func name(_ mask: UIInterfaceOrientationMask) -> String {
@@ -641,8 +745,17 @@ final class PlayerWindowController {
     /// 系统问「这个窗口支持哪些方向」时也记一笔（AppDelegate 调用），看系统到底传的是哪个窗口
     func logOrientationQuery(window: UIWindow?, answer: UIInterfaceOrientationMask) {
         let kind: String
-        if window == nil { kind = "nil" } else if window is PlayerWindow { kind = "播放器窗" } else { kind = "主窗" }
+        if let window {
+            kind = (window is PlayerWindow) ? "PlayerWindow" : String(describing: type(of: window))
+        } else {
+            kind = "nil"
+        }
+        let summary = "\(kind)->\(Self.name(answer))"
         debug("询问 \(kind) → \(Self.name(answer))")
+        if summary != lastLoggedQuery {
+            lastLoggedQuery = summary
+            DebugLog.shared.recordOrientation("query", summary)
+        }
     }
 
     /// 附在「复制播放诊断信息」后面的播放器窗口记录
