@@ -13,13 +13,20 @@ import UIKit
 enum PictureInPictureSettings {
     private static let autoKey = "player.autoPictureInPicture"
 
-    /// 播放中回到桌面时自动变成小窗继续播（默认打开）
+    /// 播放中回到桌面时自动变成小窗继续播（容器环境默认关闭以降低内存尖峰）
     static var automatic: Bool {
-        get { UserDefaults.standard.object(forKey: autoKey) as? Bool ?? true }
+        get { UserDefaults.standard.object(forKey: autoKey) as? Bool ?? !RuntimeEnvironment.isContainer }
         set { UserDefaults.standard.set(newValue, forKey: autoKey) }
     }
 
-    static var supported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
+    static var hasBackgroundAudioMode: Bool {
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        return modes.contains("audio")
+    }
+
+    static var supported: Bool {
+        AVPictureInPictureController.isPictureInPictureSupported() && hasBackgroundAudioMode
+    }
 }
 
 // MARK: - CPU 出图
@@ -230,7 +237,7 @@ enum PiPFrames {
 
     /// 把内核截下的一帧（BGR0、原始分辨率）缩小后放进小窗图层。
     /// 小窗要从播放页的画面「飞」出去，图层里得先有一帧当前画面，系统才认为可以开小窗。
-    static func still(from frame: MPVEngine.RawFrame, maxWidth: Int = 1280) -> CVPixelBuffer? {
+    static func still(from frame: MPVEngine.RawFrame, maxWidth: Int = 640) -> CVPixelBuffer? {
         let scale = min(1, Double(maxWidth) / Double(frame.width))
         let width = max(2, Int(Double(frame.width) * scale) & ~1)
         let height = max(2, Int(Double(frame.height) * scale) & ~1)
@@ -313,7 +320,7 @@ final class PlayerPictureInPicture {
             return
         }
         // 图层里还没有画面：先放一帧，再试一次
-        grabStill { [weak self] in
+        grabStill(userInitiated: true) { [weak self] in
             guard let self else { return }
             if self.controller.isPictureInPicturePossible {
                 self.controller.startPictureInPicture()
@@ -328,9 +335,13 @@ final class PlayerPictureInPicture {
         controller.stopPictureInPicture()
     }
 
-    /// 截一帧当前画面放进小窗图层（只截视频，不经过 GPU）。播放开始后和即将退到后台时各做一次，
-    /// 这样系统认为可以开小窗，小窗飞出去时也是当前画面。
-    func grabStill(then completion: (() -> Void)? = nil) {
+    /// 截一帧当前画面放进小窗图层（只截视频，不经过 GPU）。播放开始后和即将退到后台时按需调用，
+    /// 容器环境或低电量模式下禁用自动抓帧，仅在用户主动点击小窗按钮时按限宽（640px）执行。
+    func grabStill(userInitiated: Bool = false, then completion: (() -> Void)? = nil) {
+        if !userInitiated && (RuntimeEnvironment.isContainer || ProcessInfo.processInfo.isLowPowerModeEnabled || !PictureInPictureSettings.automatic) {
+            completion?()
+            return
+        }
         guard !grabbingStill, !controller.isPictureInPictureActive, let engine = playback?.engineForPictureInPicture else {
             completion?()
             return

@@ -132,6 +132,12 @@ final class DirectLinkCache: @unchecked Sendable {
         entries[pickcode] = (url, Date())
     }
 
+    func invalidate(_ pickcode: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeValue(forKey: pickcode)
+    }
+
     func clear() {
         lock.lock()
         defer { lock.unlock() }
@@ -700,8 +706,8 @@ struct API115 {
 
     // MARK: - 直链
 
-    func downloadURL(pickcode: String) async throws -> URL {
-        if let cached = DirectLinkCache.shared.get(pickcode) { return cached }
+    func downloadURL(pickcode: String, bypassCache: Bool = false) async throws -> URL {
+        if !bypassCache, let cached = DirectLinkCache.shared.get(pickcode) { return cached }
         let uid = userId
         guard !uid.isEmpty else { throw API115Error.data("登录态里没有 UID") }
 

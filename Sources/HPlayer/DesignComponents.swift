@@ -606,7 +606,7 @@ struct DesignNotice: View {
     var body: some View {
         Label {
             Text(text).fixedSize(horizontal: false, vertical: true)
-        } icon: { HPIcon(assetName: symbol) }
+        } icon: { HPIcon(assetName: symbol, size: 13) }
         .font(Theme.Typo.meta)
         .foregroundStyle(warning ? Theme.warning : Theme.textSecondary)
         .lineSpacing(3)

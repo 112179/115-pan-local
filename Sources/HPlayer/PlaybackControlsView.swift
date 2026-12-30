@@ -242,6 +242,12 @@ struct PlaybackControlsView: View {
     var onOpenQuality: () -> Void = { }
     var onQuality: (String) -> Void = { _ in }
     var onRetry: () -> Void = { }
+    var showsCastButton = false
+    var playMode: PlaybackPlayMode = .off
+    var onPlayModeChange: ((PlaybackPlayMode) -> Void)? = nil
+    var onPlaybackEnded: (() -> Void)? = nil
+    var onSleepAtEpisodeEndChanged: ((Bool) -> Void)? = nil
+    var onScrubbingChanged: ((Bool) -> Void)? = nil
     var onResolveAirPlayStream: (() async -> CastResolvedStream?)? = nil
     var onClose: () -> Void
 
@@ -323,7 +329,6 @@ struct PlaybackControlsView: View {
     /// 正在写的弹幕 / 评论：输入栏盖在整页上，贴着键盘
     @State private var composer: SocialComposerTarget?
     @State private var showSignIn = false
-    @AppStorage("player.autoPlayNext") private var autoPlayNext = true
 
     /// 竖屏时顶部小窗播放器的高度（不含状态栏）：跟着视频的比例走。
     /// 16:9 和更宽的片子是 16:9 的框，画面铺满整个宽度；4:3、竖拍的片子框更高，最高到正方形。
@@ -404,7 +409,7 @@ struct PlaybackControlsView: View {
                             .zIndex(9)
                     }
 
-                    if showCastPicker {
+                    if showsCastButton && showCastPicker {
                         let descriptor = playback.castMediaDescriptor
                         let airplayUnsupported = descriptor.map { !AirPlayCastController.isAirPlayNativelySupported(url: $0.url) } ?? false
                         CastDevicePickerView(
@@ -468,7 +473,7 @@ struct PlaybackControlsView: View {
         .animeSignInSheet(isPresented: $showSignIn)
         .designScreen("player")
         .statusBarHidden(isLandscapeWindow)
-        .defersSystemGestures(on: isLandscapeWindow ? .all : [])
+        .defersSystemGestures(on: isLandscapeWindow ? .bottom : [])
         .persistentSystemOverlays(controlsVisible ? .automatic : .hidden)
         .onAppear {
             updateBusy(loading || playback.buffering)
@@ -514,8 +519,18 @@ struct PlaybackControlsView: View {
             Task { await castManager.updateMedia(media, fallbackResolver: onResolveAirPlayStream) }
         }
         .onChange(of: castManager.ended) { didEnd in
-            guard didEnd, autoPlayNext || Self.testAutoNext, !Self.isUITest || Self.testAutoNext, let id = nextID else { return }
-            onSelect(id)
+            guard didEnd else { return }
+            if sleepTimer == .episodeEnd {
+                sleepTimer = .off
+                onSleepAtEpisodeEndChanged?(false)
+                showNotice("定时关闭：本集已结束")
+                return
+            }
+            if let onPlaybackEnded {
+                onPlaybackEnded()
+            } else if playMode != .off || Self.testAutoNext, !Self.isUITest || Self.testAutoNext, let id = nextID {
+                onSelect(id)
+            }
         }
         .onChange(of: castManager.notice) { text in
             guard !text.isEmpty else { return }
@@ -542,16 +557,30 @@ struct PlaybackControlsView: View {
             showNotice(text)
             playback.notice = ""
         }
+        .onChange(of: dragging) { isDragging in
+            onScrubbingChanged?(isDragging)
+        }
         .onChange(of: playback.ended) { ended in
-            // 自动连播：播完这一集接着播下一集（界面测试里关闭，免得切走正在检查的那一集）
-            guard ended, autoPlayNext || Self.testAutoNext, !Self.isUITest || Self.testAutoNext, let id = nextID else { return }
-            onSelect(id)
+            guard ended else { return }
+            if sleepTimer == .episodeEnd {
+                sleepTimer = .off
+                onSleepAtEpisodeEndChanged?(false)
+                showNotice("定时关闭：本集已结束")
+                return
+            }
+            // 自动连播：统一交给上层按 PlaybackPlayMode 决策（界面测试里保持关闭）
+            if let onPlaybackEnded {
+                if !Self.isUITest || Self.testAutoNext { onPlaybackEnded() }
+            } else if playMode != .off || Self.testAutoNext, !Self.isUITest || Self.testAutoNext, let id = nextID {
+                onSelect(id)
+            }
         }
         .onChange(of: playback.currentTime) { time in
             // 定时关闭「本集结束」：快到结尾时暂停，不再自动播下一集
             guard sleepTimer == .episodeEnd, playback.duration > 0, time >= playback.duration - 1.5, playback.playing else { return }
             playback.toggle()
             sleepTimer = .off
+            onSleepAtEpisodeEndChanged?(false)
             showNotice("定时关闭：本集已结束")
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
@@ -599,20 +628,22 @@ struct PlaybackControlsView: View {
             // 字幕和音轨在底栏右边已经有一个按钮，顶栏不再重复
             // 顶栏只在横屏出现；竖屏的「…」在视频区自己的控制层里
             GlassButtonGroup {
-                GlassIconButton(systemImage: AppIcon.cast.name, label: castManager.isCasting ? "投屏中" : "投屏") { openCastPicker() }
-                    .overlay(alignment: .topTrailing) {
-                        if castManager.isCasting {
-                            Circle()
-                                .fill(Theme.gold)
-                                .frame(width: 8, height: 8)
-                                .overlay { Circle().strokeBorder(Color.black.opacity(Theme.Opacity.strong), lineWidth: 1.5) }
-                                .padding(.top, 6)
-                                .padding(.trailing, 6)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
+                if showsCastButton {
+                    GlassIconButton(systemImage: AppIcon.cast.name, label: castManager.isCasting ? "投屏中" : "投屏") { openCastPicker() }
+                        .overlay(alignment: .topTrailing) {
+                            if castManager.isCasting {
+                                Circle()
+                                    .fill(Theme.gold)
+                                    .frame(width: 8, height: 8)
+                                    .overlay { Circle().strokeBorder(Color.black.opacity(Theme.Opacity.strong), lineWidth: 1.5) }
+                                    .padding(.top, 6)
+                                    .padding(.trailing, 6)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
                         }
-                    }
-                    .accessibilityIdentifier("playback.cast")
+                        .accessibilityIdentifier("playback.cast")
+                }
                 if playback.pictureInPictureSupported {
                     GlassIconButton(systemImage: pipIconName, label: pipLabel) { togglePictureInPicture() }
                         .accessibilityIdentifier("playback.pip")
@@ -738,12 +769,14 @@ struct PlaybackControlsView: View {
         ZStack {
             HStack(spacing: 0) {
                 HStack(spacing: 0) {
-                    Button { togglePopover(.quality) } label: { qualityIcon }
-                        .buttonStyle(.plain)
-                        .background { popoverLens(.quality) }
-                        .accessibilityLabel("播放画质")
-                        .accessibilityIdentifier("playback.quality")
-                        .playerAnchor(.popover(.quality))
+                    if !qualities.isEmpty {
+                        Button { togglePopover(.quality) } label: { qualityIcon }
+                            .buttonStyle(.plain)
+                            .background { popoverLens(.quality) }
+                            .accessibilityLabel("播放画质")
+                            .accessibilityIdentifier("playback.quality")
+                            .playerAnchor(.popover(.quality))
+                    }
                     Button { togglePopover(.speed) } label: {
                         controlIcon(AppIcon.speed.name, label: "播放速度", size: 20)
                             .foregroundStyle(abs(displayedRate - 1) > 0.01 ? Theme.gold : Color.white)
@@ -1207,13 +1240,29 @@ struct PlaybackControlsView: View {
                     .font(.scaled(13))
                     .foregroundStyle(.white.opacity(Theme.Opacity.strong))
                 Spacer(minLength: 8)
-                Text("自动连播")
-                    .font(.scaled(13))
-                    .foregroundStyle(.white.opacity(Theme.Opacity.heavy))
-                Toggle("自动连播", isOn: $autoPlayNext)
-                    .labelsHidden()
-                    .tint(Theme.accentFill)
-                    .accessibilityIdentifier("playback.autoNext")
+                Menu {
+                    ForEach(PlaybackPlayMode.allCases) { mode in
+                        Button {
+                            onPlayModeChange?(mode)
+                            revealControls()
+                        } label: {
+                            Label(mode.title, systemImage: mode == playMode ? "checkmark" : mode.icon)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: playMode.icon)
+                        Text(playMode.shortTitle)
+                    }
+                    .font(.scaled(13, weight: .medium))
+                    .foregroundStyle(playMode == .off ? Color.white.opacity(Theme.Opacity.heavy) : Theme.gold)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(Theme.Opacity.faint), in: Capsule())
+                }
+                .accessibilityLabel("播放模式")
+                .accessibilityValue(playMode.title)
+                .accessibilityIdentifier("playback.playMode")
             }
             .padding(.leading, 10)
             .padding(.trailing, 4)
@@ -1897,20 +1946,22 @@ struct PlaybackControlsView: View {
                         .accessibilityIdentifier("playback.close")
                     Spacer(minLength: 8)
                     GlassButtonGroup {
-                        GlassIconButton(systemImage: AppIcon.cast.name, label: castManager.isCasting ? "投屏中" : "投屏") { openCastPicker() }
-                            .overlay(alignment: .topTrailing) {
-                                if castManager.isCasting {
-                                    Circle()
-                                        .fill(Theme.gold)
-                                        .frame(width: 8, height: 8)
-                                        .overlay { Circle().strokeBorder(Color.black.opacity(Theme.Opacity.strong), lineWidth: 1.5) }
-                                        .padding(.top, 6)
-                                        .padding(.trailing, 6)
-                                        .allowsHitTesting(false)
-                                        .accessibilityHidden(true)
+                        if showsCastButton {
+                            GlassIconButton(systemImage: AppIcon.cast.name, label: castManager.isCasting ? "投屏中" : "投屏") { openCastPicker() }
+                                .overlay(alignment: .topTrailing) {
+                                    if castManager.isCasting {
+                                        Circle()
+                                            .fill(Theme.gold)
+                                            .frame(width: 8, height: 8)
+                                            .overlay { Circle().strokeBorder(Color.black.opacity(Theme.Opacity.strong), lineWidth: 1.5) }
+                                            .padding(.top, 6)
+                                            .padding(.trailing, 6)
+                                            .allowsHitTesting(false)
+                                            .accessibilityHidden(true)
+                                    }
                                 }
-                            }
-                            .accessibilityIdentifier("playback.cast")
+                                .accessibilityIdentifier("playback.cast")
+                        }
                         if playback.pictureInPictureSupported {
                             GlassIconButton(systemImage: pipIconName, label: pipLabel) { togglePictureInPicture() }
                                 .accessibilityIdentifier("playback.pip")
@@ -2144,7 +2195,9 @@ struct PlaybackControlsView: View {
     /// 点一下在胶囊下面弹出菜单（不是底部面板）。
     private var quickRow: some View {
         HStack(spacing: 6) {
-            quickCell(.quality, selectedQuality.isEmpty ? "原画" : selectedQuality, "清晰度", icon: .playback, id: "playback.quality")
+            if !qualities.isEmpty {
+                quickCell(.quality, selectedQuality.isEmpty ? "原画" : selectedQuality, "清晰度", icon: .playback, id: "playback.quality")
+            }
             quickCell(.speed, "\(String(format: "%g", displayedRate))×", "倍速", icon: .speed, id: "playback.speed",
                       on: abs(displayedRate - 1) > 0.01)
             quickCell(.tracks, "字幕", "字幕", icon: .subtitle, id: "playback.tracks",
@@ -2462,7 +2515,7 @@ struct PlaybackControlsView: View {
             enterOnlineSubtitleSearch()
         } label: {
             HStack(spacing: 8) {
-                HPIcon(assetName: AppIcon.search.name)
+                HPIcon(assetName: AppIcon.search.name, size: landscape ? 14 : 15)
                     .font(.scaled(landscape ? 14 : 15, weight: .medium))
                     .foregroundStyle(actionColor)
                     .frame(width: landscape ? 16 : 18)
@@ -2866,7 +2919,7 @@ struct PlaybackControlsView: View {
         return UnifiedEpisodeShelf(
             items: shelfItems,
             currentID: selectedID,
-            summary: "\(autoPlayNext ? "自动连播 · " : "")共 \(max(items.count, 1)) 集",
+            summary: "\(playMode != .off ? "\(playMode.shortTitle) · " : "")共 \(max(items.count, 1)) 集",
             isExpanded: $episodesExpanded,
             isDescending: $episodesDescending,
             showsNowPlayingOnCurrent: true,
@@ -2882,14 +2935,28 @@ struct PlaybackControlsView: View {
             },
             expandedFooter: {
             HStack {
-                Text("自动连播")
+                Text("播完后")
                     .font(Theme.Typo.row)
                     .foregroundStyle(Theme.textSecondary)
                 Spacer(minLength: Theme.Space.sm)
-                Toggle("自动连播", isOn: $autoPlayNext)
-                    .labelsHidden()
-                    .tint(Theme.accentFill)
-                    .accessibilityIdentifier("playback.episodes.autoNext")
+                Menu {
+                    ForEach(PlaybackPlayMode.allCases) { mode in
+                        Button {
+                            onPlayModeChange?(mode)
+                            revealControls()
+                        } label: {
+                            Label(mode.title, systemImage: mode == playMode ? "checkmark" : mode.icon)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: playMode.icon)
+                        Text(playMode.title)
+                    }
+                    .font(Theme.Typo.row)
+                    .foregroundStyle(playMode == .off ? Theme.textSecondary : Theme.textPrimary)
+                }
+                .accessibilityIdentifier("playback.episodes.playMode")
             }
             .frame(minHeight: 44)
             }
@@ -2922,7 +2989,11 @@ struct PlaybackControlsView: View {
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        if autoPlayNext {
+                        if playMode == .repeatOne {
+                            Text("当前为单集循环")
+                                .font(.scaled(12))
+                                .foregroundStyle(Theme.textTertiary)
+                        } else if playMode != .off {
                             Text("本集结束后自动播放")
                                 .font(.scaled(12))
                                 .foregroundStyle(Theme.textTertiary)
@@ -3325,7 +3396,7 @@ struct PlaybackControlsView: View {
         let side: CGFloat
         if landscape {
             let leadingSide = max(insets.leading, 28) + 42 + 12 + 80 + 12
-            let trailingSide = max(insets.trailing, 28) + (playback.pictureInPictureSupported ? 260 : 206) + 12
+            let trailingSide = max(insets.trailing, 28) + (playback.pictureInPictureSupported ? 208 : 154) + (showsCastButton ? 52 : 0) + 12
             side = max(leadingSide, trailingSide)
         } else {
             side = 4 + 128 + 12
@@ -3398,7 +3469,7 @@ struct PlaybackControlsView: View {
     // MARK: 小部件
 
     private func controlIcon(_ name: String, label: String, size: CGFloat = 20, frame: CGFloat = 44) -> some View {
-        HPIcon(assetName: name)
+        HPIcon(assetName: name, size: size)
             .font(.scaled(size, weight: .semibold))
             .frame(width: frame, height: 44)
             .contentShape(Rectangle())
@@ -3483,6 +3554,7 @@ struct PlaybackControlsView: View {
     }
     private func setSleepTimer(_ option: SleepTimer) {
         sleepTimer = option
+        onSleepAtEpisodeEndChanged?(option == .episodeEnd)
         sleepTask?.cancel()
         guard case .minutes(let minutes) = option else { return }
         sleepTask = Task { @MainActor in
@@ -3997,6 +4069,7 @@ struct PlaybackControlsView: View {
         }
     }
     private func openCastPicker() {
+        guard showsCastButton else { return }
         hideTask?.cancel()
         popover = nil
         showPortraitMore = false
@@ -4084,7 +4157,7 @@ private struct GlassIconButton: View {
     var body: some View {
         if #available(iOS 26.0, *) {
             Button(action: action) {
-                HPIcon(assetName: systemImage)
+                HPIcon(assetName: systemImage, size: diameter * 0.36)
                     .font(.scaled(diameter * 0.36, weight: .semibold))
                     .frame(width: diameter - 14, height: diameter - 14)
             }
@@ -4093,7 +4166,7 @@ private struct GlassIconButton: View {
             .accessibilityLabel(label)
         } else {
             Button(action: action) {
-                HPIcon(assetName: systemImage)
+                HPIcon(assetName: systemImage, size: diameter * 0.36)
                     .font(.scaled(diameter * 0.36, weight: .semibold))
                     .frame(width: diameter, height: diameter)
                     .background(.ultraThinMaterial, in: Circle())

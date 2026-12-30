@@ -68,47 +68,9 @@ enum HPIconFont {
         return rendered.withRenderingMode(template ? .alwaysTemplate : .alwaysOriginal)
     }
 
-    /// 从 SwiftUI.Font 里尽力取出字号（公开 API 要 iOS 26 才给 resolve(in:)）。
+    /// 简化后的字号读取：不再通过 Mirror 反射扫 SwiftUI.Font 内部结构。
     static func pointSize(from font: Font?) -> CGFloat? {
-        guard let font else { return nil }
-        if #available(iOS 26.0, *) {
-            let context = (EnvironmentValues().fontResolutionContext)
-            let resolved = font.resolve(in: context)
-            if resolved.pointSize > 0 { return resolved.pointSize }
-        }
-        if let size = mirrorSize(of: font) { return size }
-        return nil
-    }
-
-    private static func mirrorSize(of value: Any, depth: Int = 0) -> CGFloat? {
-        guard depth < 8 else { return nil }
-        let mirror = Mirror(reflecting: value)
-        for child in mirror.children {
-            if let label = child.label?.lowercased(), label.contains("size") {
-                if let n = numeric(child.value), n >= 4, n <= 200 { return CGFloat(n) }
-            }
-        }
-        for child in mirror.children {
-            if let found = mirrorSize(of: child.value, depth: depth + 1) { return found }
-        }
-        if let sup = mirror.superclassMirror, !mirror.children.isEmpty || true {
-            for child in sup.children {
-                if let label = child.label?.lowercased(), label.contains("size"), let n = numeric(child.value), n >= 4, n <= 200 {
-                    return CGFloat(n)
-                }
-            }
-        }
-        return nil
-    }
-
-    private static func numeric(_ value: Any) -> Double? {
-        switch value {
-        case let v as CGFloat: return Double(v)
-        case let v as Double: return v
-        case let v as Float: return Double(v)
-        case let v as Int: return Double(v)
-        default: return nil
-        }
+        nil
     }
 }
 
@@ -138,7 +100,6 @@ struct HPIcon: View {
         self.explicitSize = size
     }
 
-    @Environment(\.font) private var envFont
     @Environment(\.hpIconSize) private var envIconSize
 
     var body: some View {
@@ -153,7 +114,6 @@ struct HPIcon: View {
     private var resolvedSize: CGFloat {
         if let explicitSize, explicitSize > 0 { return explicitSize }
         if let envIconSize, envIconSize > 0 { return envIconSize }
-        if let size = HPIconFont.pointSize(from: envFont) { return size }
         return 17
     }
 

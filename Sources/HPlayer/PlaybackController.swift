@@ -42,7 +42,10 @@ enum ReadaheadLevel: Int, CaseIterable, Identifiable {
     private static let key = "player.readaheadSeconds"
 
     static var saved: ReadaheadLevel {
-        get { ReadaheadLevel(rawValue: UserDefaults.standard.integer(forKey: key)) ?? .tenMinutes }
+        get {
+            let fallback: ReadaheadLevel = RuntimeEnvironment.isContainer ? .fiveMinutes : .tenMinutes
+            return ReadaheadLevel(rawValue: UserDefaults.standard.integer(forKey: key)) ?? fallback
+        }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
     }
 }
@@ -79,7 +82,10 @@ enum CacheStorageMode: String, CaseIterable, Identifiable {
     private static let key = "player.cacheStorageMode"
 
     static var saved: CacheStorageMode {
-        get { CacheStorageMode(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .diskLarge }
+        get {
+            let fallback: CacheStorageMode = RuntimeEnvironment.isContainer ? .disk : .diskLarge
+            return CacheStorageMode(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? fallback
+        }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
     }
 }
@@ -398,7 +404,10 @@ final class PlaybackController: ObservableObject {
             NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 // 可能要回到桌面了：把当前画面放进小窗图层，自动进小窗时从当前画面飞出去
                 Task { @MainActor [weak self] in
-                    guard let self, self.autoPictureInPicture, self.playing, self.loaded,
+                    guard let self, self.autoPictureInPicture,
+                          !RuntimeEnvironment.isContainer,
+                          !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                          self.playing, self.loaded,
                           !self.pictureInPictureActive, !self.pictureInPictureStarting else { return }
                     self.pictureInPicture?.grabStill()
                 }
@@ -1328,6 +1337,7 @@ final class PlaybackController: ObservableObject {
         seekEpoch &+= 1
         inFlightSeekCommands = 0
         engine?.command(["stop"])
+        LocalStreamProxy.shared.releasePlaybackCaches()
         resetState(keepDuration: false)
         playing = false
         buffering = false
@@ -2066,9 +2076,12 @@ final class PlaybackController: ObservableObject {
     private func reopenInPlace() {
         guard let url = currentURL else { return }
         open(url, direct115: currentDirect115, directCookie: currentCookie, customHeaders: currentCustomHeaders,
-             preservingPosition: true, refreshURL: urlRefresher, autoRecover: watchdogEnabled,
-             openTimeoutSeconds: openTimeoutSeconds, streamID: currentStreamID,
-             playlistRenew: currentPlaylistRenew, isTorrentStream: currentTorrentStream)
+             preservingPosition: true, refreshURL: urlRefresher, refreshStream: streamRefresher,
+             autoRecover: watchdogEnabled, openTimeoutSeconds: openTimeoutSeconds, streamID: currentStreamID,
+             playlistRenew: currentPlaylistRenew, title: currentTitle,
+             subtitleIdentifier: currentSubtitleIdentifier, imdbID: currentIMDBID,
+             isAdultVideo: currentIsAdultVideo, skipRemoteHash: currentSkipRemoteHash,
+             isTorrentStream: currentTorrentStream)
     }
 
     // MARK: 小窗播放
@@ -2091,7 +2104,7 @@ final class PlaybackController: ObservableObject {
         pictureInPicture?.stop()
         pictureInPicture = PlayerPictureInPicture(layer: layer, playback: self)
         pictureInPictureStillReady = false
-        if hasPlayed {
+        if hasPlayed, autoPictureInPicture, !RuntimeEnvironment.isContainer, !ProcessInfo.processInfo.isLowPowerModeEnabled {
             pictureInPictureStillReady = true
             pictureInPicture?.grabStill()
         }
@@ -2248,7 +2261,8 @@ final class PlaybackController: ObservableObject {
                 }
             }
             if !statusNote.isEmpty, recoveryTask == nil { statusNote = "" }
-            if !pictureInPictureStillReady, !pictureInPictureActive {
+            if !pictureInPictureStillReady, !pictureInPictureActive,
+               autoPictureInPicture, !RuntimeEnvironment.isContainer, !ProcessInfo.processInfo.isLowPowerModeEnabled {
                 // 系统要等小窗图层里有画面才允许开小窗：开播后先放一帧
                 pictureInPictureStillReady = true
                 pictureInPicture?.grabStill()
@@ -2781,17 +2795,19 @@ final class PlaybackController: ObservableObject {
             if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
             var target = url
             var updatedHeaders = customHeaders
+            var updatedCookie = cookie
             if let freshStreamRefresher, let fresh = try? await freshStreamRefresher() {
                 target = fresh.url
                 if let headers = fresh.headers {
                     for (k, v) in headers { updatedHeaders[k] = v }
+                    if let freshCookie = headers["Cookie"] { updatedCookie = freshCookie }
                 }
             } else if let refresher, let fresh = try? await refresher() {
                 target = fresh
             }
             guard let self, !Task.isCancelled, self.session == currentSession else { return }
             self.recoveryTask = nil
-            self.start(target, direct115: direct115, cookie: cookie, customHeaders: updatedHeaders,
+            self.start(target, direct115: direct115, cookie: updatedCookie, customHeaders: updatedHeaders,
                        position: self.pendingSeek ?? position, keepPlaying: !self.userPaused, keepDuration: true)
         }
         updateFlags()

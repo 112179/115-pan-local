@@ -324,7 +324,7 @@ struct IconTile: View {
     }
 
     var body: some View {
-        HPIcon(assetName: symbolName)
+        HPIcon(assetName: symbolName, size: size * 0.5)
             .font(.scaled(size * 0.5, weight: Theme.iconWeight))
             .foregroundStyle(tone.foreground)
             .frame(width: size, height: size)
@@ -380,7 +380,7 @@ struct NavigationIcon: View {
                 .contentShape(Rectangle())
                 .accessibilityLabel(Text(icon.spokenName))
         } else {
-            HPIcon(icon: icon, active: active)
+            HPIcon(icon: icon, active: active, size: size)
                 .font(.system(size: size, weight: Theme.iconWeight))
                 .foregroundStyle(Color(uiColor: color))
                 .frame(width: 22, height: 22)

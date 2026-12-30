@@ -70,9 +70,9 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     fileprivate var hlsSegmentHeaderTimeouts: [TimeInterval] = [6.0, 9.0]
     /// HLS 密钥与分片并发预取开关（生产环境默认开启；自定义 URLProtocol 的单测默认关闭以免打乱脚本队列，可由测试显式开启）。
     fileprivate var hlsPrefetchEnabled: Bool = true
-    fileprivate var hlsPrefetchConcurrency: Int = 4
+    fileprivate var hlsPrefetchConcurrency: Int = RuntimeEnvironment.isContainer ? 2 : 4
     fileprivate var hlsPlaylistCacheTTL: TimeInterval = 15.0
-    fileprivate var hlsMaxTotalCacheBytes: Int = 20 * 1_048_576
+    fileprivate var hlsMaxTotalCacheBytes: Int = RuntimeEnvironment.isContainer ? 8 * 1_048_576 : 20 * 1_048_576
     fileprivate var hlsMaxSinglePrefetchBytes: Int = 8 * 1_048_576
     /// profile -> playlistKey（即使 streamID 为 nil 也能稳定识别 HLS 子分片与健康状态）
     private var playlistProfiles: [String: String] = [:]
@@ -1469,6 +1469,15 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         cancelHLSPrefetch(exceptProfile: activeProfile)
     }
 
+    private func cancelAllPrewarms(keepingKey keepKey: String? = nil) {
+        let keys = prewarms.keys.filter { $0 != keepKey }
+        for key in keys {
+            if let transfer = prewarms.removeValue(forKey: key) {
+                transfer.cancel()
+            }
+        }
+    }
+
     private func purgeHLSCachesOnMemoryWarning() {
         cachedPlaylists.removeAll()
         cachedPlaylistOrder.removeAll()
@@ -1479,6 +1488,25 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
                 }
             }
             state.completedOrder.removeAll()
+        }
+        cancelAllPrewarms()
+        blockCache.purgeAll()
+    }
+
+    /// 播放停止或切集时释放内存块缓存、预热任务与 HLS 缓存（可选择保留指定 streamID）。
+    func releasePlaybackCaches(keepingStreamID: String? = nil) {
+        queue.async {
+            let trimmed = keepingStreamID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keepKey = (trimmed?.isEmpty == false) ? trimmed : nil
+            self.cachedPlaylists.removeAll()
+            self.cachedPlaylistOrder.removeAll()
+            if keepKey == nil {
+                self.cancelHLSPrefetch(exceptProfile: nil)
+            } else if let state = self.hlsPrefetchState, state.streamKey != keepKey {
+                self.cancelHLSPrefetch(exceptProfile: nil)
+            }
+            self.cancelAllPrewarms(keepingKey: keepKey)
+            self.blockCache.purgeAll(keepingKey: keepKey)
         }
     }
 
@@ -1721,10 +1749,10 @@ private final class StreamBlockCache {
         var blocks: [Block] = []
     }
 
-    private static let headPinBytes: Int64 = 4 * 1_048_576
-    private static let tailPinBytes: Int64 = 4 * 1_048_576
+    private static let headPinBytes: Int64 = RuntimeEnvironment.isContainer ? 2 * 1_048_576 : 4 * 1_048_576
+    private static let tailPinBytes: Int64 = RuntimeEnvironment.isContainer ? 2 * 1_048_576 : 4 * 1_048_576
     private static let maxSingleBlockBytes = 2 * 1_048_576
-    private let maxTotalBytes = 48 * 1_048_576
+    private let maxTotalBytes = RuntimeEnvironment.isContainer ? 16 * 1_048_576 : 24 * 1_048_576
     private var entries: [String: Entry] = [:]
     private var clock: UInt64 = 0
     private(set) var totalBytes = 0
@@ -1856,6 +1884,21 @@ private final class StreamBlockCache {
 
     func invalidate(key: String) {
         removeEntry(key: key)
+    }
+
+    func purgeAll(keepingKey keepKey: String? = nil) {
+        guard let keepKey else {
+            entries.removeAll()
+            totalBytes = 0
+            return
+        }
+        if let kept = entries[keepKey] {
+            entries = [keepKey: kept]
+            totalBytes = kept.blocks.reduce(0) { $0 + $1.data.count }
+        } else {
+            entries.removeAll()
+            totalBytes = 0
+        }
     }
 
     private func removeEntry(key: String) {
@@ -2612,9 +2655,9 @@ private final class HLSPrefetchTransfer: UpstreamTaskHandler {
 
 /// mpv 发来的一个请求：读请求头，转成 URLSession 请求，再把响应原样写回去。一个连接只服务一个请求。
 private final class ProxyConnection: UpstreamTaskHandler {
-    /// 写给 mpv 的数据积压超过 4MB 就暂停下载，降到 1MB 再继续，减少快速 seek 取消时的下行队列积压
-    private static let pauseBytes = 4 * 1_048_576
-    private static let resumeBytes = 1 * 1_048_576
+    /// 写给 mpv 的数据积压超过阈值就暂停下载，降到低水位再继续，减少快速 seek 取消时的下行队列积压
+    private static let pauseBytes = RuntimeEnvironment.isContainer ? 2 * 1_048_576 : 4 * 1_048_576
+    private static let resumeBytes = RuntimeEnvironment.isContainer ? 512 * 1024 : 1 * 1_048_576
 
     private let connection: NWConnection
     private let proxy: LocalStreamProxy

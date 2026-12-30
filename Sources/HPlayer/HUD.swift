@@ -440,7 +440,7 @@ struct CopyCodeChip: View {
             copier.copy(code)
         } label: {
             HStack(spacing: 4) {
-                HPIcon(assetName: copier.isCopied() ? AppIcon.check.name : AppIcon.copy.name)
+                HPIcon(assetName: copier.isCopied() ? AppIcon.check.name : AppIcon.copy.name, size: 12)
                 Text(copier.isCopied() ? "已复制" : "复制番号")
             }
             .font(.caption.weight(.medium))

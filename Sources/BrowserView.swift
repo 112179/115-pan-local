@@ -553,13 +553,8 @@ struct BrowserList: View {
 
     private var playlistObservedList: some View {
         refreshableList
-            // 播放列表切集请求（上一集 / 下一集 / 自动下一集）：由这里重新解析直链并替换播放目标。
-            // 请求只可能来自播放页里的控件（手动）或 LocalPlayerView 在 `session.ended` 时调用
-            // `notifyPlaybackEnded(pickcode:)`（自动下一集）；不再根据播放历史里的 completed 猜测。
-            .onChange(of: playlistBridge.pendingRequest) { _, request in
-                if let request { handlePlaylistRequest(request) }
-            }
-            // 打开新的播放目标时：不是从播放列表切集进来的（例如播放历史里点一条）就清空队列
+            // 切集和连播已收敛到 LocalPlayerView 内复用同一 PlayerWindow/MPVEngine 完成；
+            // 这里仅同步外部新打开的播放目标与队列。
             .onChange(of: target?.pickcode) { _, newPickcode in
                 syncPlaylistTarget(newPickcode)
             }
@@ -646,9 +641,16 @@ struct BrowserList: View {
     }
 
     private func playerCover(for item: PlayerTarget) -> some View {
-        LocalPlayerView(title: item.title, url: item.url, pickcode: item.pickcode)
-            .id(item.id)
-            .environment(playlistBridge)
+        LocalPlayerView(
+            title: item.title,
+            url: item.url,
+            pickcode: item.pickcode,
+            onSessionExpired: {
+                auth.logout()
+            }
+        )
+        .id(item.id)
+        .environment(playlistBridge)
     }
 
     // MARK: 文件动作面板 / 重命名
@@ -1411,49 +1413,6 @@ struct BrowserList: View {
     private var loadedVideoQueue: PlaylistQueue {
         let source = searchActive ? searchListing.items : listing.items
         return PlaylistQueue(loadedItems: source, sortMode: sortMode)
-    }
-
-    /// 处理播放列表的切集请求（上一集 / 下一集 / 自动下一集）。
-    ///
-    /// 1. 每一集都用 pickcode 重新 `downloadURL` 解析直链，不复用旧直链；
-    /// 2. 解析成功：先 `markPlaying` 再换一个新的 `PlayerTarget`（新 UUID）→ `.id(item.id)` 让播放页连同
-    ///    旧播放器一起销毁（旧播放器 onDisappear 里 stopPlayback + 保存进度），新播放页用新直链起播；
-    /// 3. 解析失败：保留当前播放（`target` 不动，不关闭播放页），只在播放器里提示失败原因，
-    ///    队列与当前位置也不变，用户可以重试或手动切集。
-    private func handlePlaylistRequest(_ request: PlaylistSwitchRequest) {
-        guard !resolving else {
-            // 上一个直链还在解析：放弃这次请求，保持当前播放
-            playlistBridge.failPendingRequest(message: "正在解析上一个播放地址，请稍候再试")
-            return
-        }
-        let wanted = request.episode.pickcode
-        guard let queued = playlistBridge.queue.episodes.first(where: { $0.pickcode == wanted }) else {
-            // 目标已经不在当前队列里（超出已加载列表 / 搜索范围）：丢弃请求，保持当前播放
-            playlistBridge.finishPendingRequest()
-            return
-        }
-        resolving = true
-        resolvingName = queued.title
-        let account = accountKey
-        Task {
-            do {
-                let url = try await auth.api.downloadURL(pickcode: queued.pickcode)
-                guard accountKey == account else {
-                    // 解析期间换了账号：不切集，保持原状
-                    playlistBridge.finishPendingRequest()
-                    resolving = false
-                    return
-                }
-                // 先登记当前条目再换 target：onChange(of: target?.pickcode) 看到 currentPickcode 已一致，不会把队列清空
-                playlistBridge.markPlaying(pickcode: queued.pickcode)
-                target = PlayerTarget(title: queued.title, url: url, pickcode: queued.pickcode)
-                playlistBridge.finishPendingRequest()
-            } catch {
-                // 切集失败：不动 target（当前播放继续），失败原因通过 bridge.lastFailure 显示在播放页里
-                playlistBridge.failPendingRequest(message: "切换到「\(queued.title)」失败：\(auth.message(for: error))")
-            }
-            resolving = false
-        }
     }
 
     // MARK: - 从「继续观看」/ 播放历史播放（每次重新解析直链）

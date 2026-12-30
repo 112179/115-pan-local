@@ -111,6 +111,13 @@ final class PlayerWindowController {
                 window.installVolumeHUDGuard()
             }
         }
+        // 兜底：若横屏关闭期间切入后台，确保全局 UIView 动画不会被永久留在关闭态
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.animationsPausedForExit else { return }
+                self.resumeAnimationsAfterExit()
+            }
+        }
     }
 
     private(set) var window: PlayerWindow?
@@ -126,7 +133,7 @@ final class PlayerWindowController {
     /// 播放页已经开始关闭淡出：晚到的转屏重试、淡入都不再执行
     private var closing = false
     /// 横屏关闭的收尾：播放器窗口已经切成全黑，等场景在黑屏里转回竖屏，再放回主窗口、让黑屏淡掉
-    private var exitingWindow: PlayerWindow?
+    private(set) var exitingWindow: PlayerWindow?
     /// 兜底：没等到转屏结束的回调时，场景报竖屏后再等一整段转屏时长（0.5 秒）才收尾，最多等 1.1 秒
     private var exitWatch: Task<Void, Never>?
     /// 点关闭、画面切黑的那一刻；黑屏多久从这里算
@@ -212,7 +219,7 @@ final class PlayerWindowController {
         revealed = false
         closing = false
         wantsLandscape = landscape
-        debug("打开 横屏=\(landscape) 设备方向=\(UIDevice.current.orientation.rawValue) 场景方向=\(scene.interfaceOrientation.rawValue)")
+        debug("打开 横屏=\(landscape) 设备方向=\(UIDevice.current.orientation.rawValue) 场景方向=\(scene.effectiveGeometry.interfaceOrientation.rawValue)")
         if landscape {
             // 主窗口只支持竖屏，它可见时系统会拒绝横屏请求：在播放器窗口出来之前就先藏好，
             // 不再等 80 毫秒以后才藏（那时第一次转屏请求很可能已经按「主窗口可见」被拒绝了）。
@@ -287,7 +294,7 @@ final class PlayerWindowController {
     }
 
     private static func isLandscape(_ window: UIWindow) -> Bool {
-        (window.windowScene?.interfaceOrientation.isLandscape ?? false) || window.bounds.width > window.bounds.height
+        (window.windowScene?.effectiveGeometry.interfaceOrientation.isLandscape ?? false) || window.bounds.width > window.bounds.height
     }
 
     /// 播放页开始关闭时调用，返回 true 表示走了横屏的「切黑」关法（播放页不用再做淡出，直接关）：
@@ -390,7 +397,7 @@ final class PlayerWindowController {
             Task { @MainActor in self?.finishExit(by: "转屏回调") }
         }
         // 换上时仍按场景当前的方向（一般是横屏），窗口保持原样
-        exit.orientations = scene.interfaceOrientation.isLandscape ? .landscape : .portrait
+        exit.orientations = scene.effectiveGeometry.interfaceOrientation.isLandscape ? .landscape : .portrait
         UIView.performWithoutAnimation {
             player.rootViewController = exit
             player.layoutIfNeeded()
@@ -414,7 +421,7 @@ final class PlayerWindowController {
                 try? await Task.sleep(nanoseconds: 20_000_000)
                 guard !Task.isCancelled, let self, let player, self.exitingWindow === player else { return }
                 let now = Date()
-                if portraitSince == nil, let scene, !scene.interfaceOrientation.isLandscape {
+                if portraitSince == nil, let scene, !scene.effectiveGeometry.interfaceOrientation.isLandscape {
                     portraitSince = now
                     self.closeNote("场景报竖屏")
                 }
@@ -448,7 +455,7 @@ final class PlayerWindowController {
             main?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
             main?.layoutIfNeeded()
         }
-        if let scene, scene.interfaceOrientation.isLandscape {
+        if let scene, scene.effectiveGeometry.interfaceOrientation.isLandscape {
             // 系统没转过去（被拒绝）：补发一次竖屏请求
             closeNote("场景仍是横屏，补发竖屏请求")
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
@@ -470,6 +477,10 @@ final class PlayerWindowController {
             }
             let wait = fadeAt.timeIntervalSinceNow
             if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            guard self.exitGeneration == generation else {
+                self.removeWindow(player)
+                return
+            }
             self.closeNote("开始淡出")
             exit?.homeIndicatorVisible = true
             UIView.animate(withDuration: Self.exitFadeDuration, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
@@ -592,8 +603,8 @@ final class PlayerWindowController {
             try? await Task.sleep(nanoseconds: delay)
             // 期间窗口被关掉、换成了新的，或者又发起了新的一轮，就不再管这一轮
             guard let self, let target, self.window === target, round == self.orientationRound else { return }
-            let landscape = scene.interfaceOrientation.isLandscape
-            self.debug("结果 #\(attempt) scene=\(scene.interfaceOrientation.rawValue) 窗口=\(Int(target.bounds.width))×\(Int(target.bounds.height))")
+            let landscape = scene.effectiveGeometry.interfaceOrientation.isLandscape
+            self.debug("结果 #\(attempt) scene=\(scene.effectiveGeometry.interfaceOrientation.rawValue) 窗口=\(Int(target.bounds.width))×\(Int(target.bounds.height))")
             if landscape == wantLandscape { self.revealWhenReady(); return }
             if attempt == 2 {
                 // 先按当前方向显示，不让用户一直对着黑屏；后面转过去时画面会跟着转
@@ -696,6 +707,12 @@ final class PlayerWindowController {
         window.bringSubviewToFront(label)
     }
 
+    /// 更新当前窗口根视图（当 `playerWindow(item:)` 原地替换非空 item 时避免重建整个窗口）
+    func updateRoot(_ root: AnyView, token: UUID) {
+        guard self.token == token, let host else { return }
+        host.rootView = root
+    }
+
     /// 手机现在往哪边横放，界面就转向哪边（设备的 landscapeLeft 对应界面的 landscapeRight）；
     /// 竖着拿时默认 landscapeRight。
     private static func preferredLandscape() -> UIInterfaceOrientationMask {
@@ -723,6 +740,8 @@ extension EnvironmentValues {
 
 private struct PlayerWindowModifier<Root: View>: ViewModifier {
     @Binding var isPresented: Bool
+    /// 配合 `playerWindow(item:)` 使用：非空 item 原地替换时同步更新窗口根视图
+    var itemID: AnyHashable? = nil
     /// nil = 按全局默认（直接横屏）
     var landscape: Bool? = nil
     let root: () -> Root
@@ -739,15 +758,17 @@ private struct PlayerWindowModifier<Root: View>: ViewModifier {
                     self.token = nil
                 }
             }
+            .onChange(of: itemID) { newID in
+                guard isPresented, newID != nil, let token,
+                      PlayerWindowController.shared.isShowing(token) else { return }
+                let view = wrappedRoot(presentationToken: token, binding: $isPresented)
+                PlayerWindowController.shared.updateRoot(AnyView(view), token: token)
+            }
             .onAppear { if isPresented { present() } }
     }
 
-    private func present() {
-        // 页面重新出现时自己的窗口还开着，不要重新弹一个（会把正在播的视频从头再开）
-        if let token, PlayerWindowController.shared.isShowing(token) { return }
-        let binding = $isPresented
-        let presentationToken = UUID()
-        let view = root()
+    private func wrappedRoot(presentationToken: UUID, binding: Binding<Bool>) -> some View {
+        root()
             // 播放窗口是独立窗口：全局 HUD 提示在播放时落到画面顶部（深色）
             .hudHost(.player)
             .environment(\.dismissPlayerWindow, {
@@ -756,6 +777,14 @@ private struct PlayerWindowModifier<Root: View>: ViewModifier {
                 binding.wrappedValue = false
                 PlayerWindowController.shared.dismiss(token: presentationToken)
             })
+    }
+
+    private func present() {
+        // 页面重新出现时自己的窗口还开着，不要重新弹一个（会把正在播的视频从头再开）
+        if let token, PlayerWindowController.shared.isShowing(token) { return }
+        let binding = $isPresented
+        let presentationToken = UUID()
+        let view = wrappedRoot(presentationToken: presentationToken, binding: binding)
         token = PlayerWindowController.shared.present(
             AnyView(view),
             token: presentationToken,
@@ -775,15 +804,18 @@ extension View {
     /// 代替 `fullScreenCover(item:)`
     func playerWindow<Item: Identifiable, Root: View>(item: Binding<Item?>, landscape: Bool? = nil,
                                                       @ViewBuilder content: @escaping (Item) -> Root) -> some View {
-        playerWindow(
-            isPresented: Binding(
-                get: { item.wrappedValue != nil },
-                set: { if !$0 { item.wrappedValue = nil } }
-            ),
-            landscape: landscape,
-            content: {
-                if let value = item.wrappedValue { content(value) }
-            }
+        modifier(
+            PlayerWindowModifier(
+                isPresented: Binding(
+                    get: { item.wrappedValue != nil },
+                    set: { if !$0 { item.wrappedValue = nil } }
+                ),
+                itemID: item.wrappedValue.map { AnyHashable($0.id) },
+                landscape: landscape,
+                root: {
+                    item.wrappedValue.map(content)
+                }
+            )
         )
     }
 }
