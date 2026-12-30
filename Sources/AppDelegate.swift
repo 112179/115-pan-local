@@ -7,7 +7,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
-        AppDelegate.orientationLock
+        // 播放器放在独立的 PlayerWindow 里：这个窗口的方向由它自己的 allowedOrientations 决定
+        // （横屏播放 / 竖屏小窗），主窗口始终跟随 orientationLock（竖屏）。
+        if let player = window as? PlayerWindow {
+            return player.allowedOrientations
+        }
+        if window == nil, let player = PlayerWindowController.shared.window {
+            return player.allowedOrientations
+        }
+        return AppDelegate.orientationLock
     }
 
     /// Gnoix 经典单开模式会把 `gnoix://open-url` 带来的链接通过 application:openURL:options: 投递进来
