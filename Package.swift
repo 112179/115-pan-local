@@ -19,16 +19,51 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/attaswift/BigInt.git", from: "5.3.0"),
-        .package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.68.0"),
+        .package(url: "https://github.com/mpvkit/MPVKit", exact: "1.1.0-n9.0.2"),
     ],
     targets: [
         .target(
             name: "Pan115Local",
             dependencies: [
                 .product(name: "BigInt", package: "BigInt"),
-                .product(name: "AetherEngine", package: "AetherEngine"),
+                .product(name: "MPVKit", package: "MPVKit"),
             ],
-            path: "Sources"
+            path: "Sources",
+            linkerSettings: [
+                .linkedLibrary("c++"),
+                .linkedLibrary("xml2"),
+                .linkedLibrary("z"),
+                .linkedLibrary("bz2"),
+                .linkedLibrary("iconv"),
+                .linkedLibrary("expat"),
+                .linkedLibrary("resolv"),
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("Security"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("MediaPlayer"),
+                .linkedFramework("CFNetwork"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("OpenGLES"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreHaptics"),
+                .linkedFramework("Metal"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("CoreTelephony"),
+                .linkedFramework("Accelerate"),
+                .linkedFramework("CoreImage"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("Photos"),
+                .linkedFramework("CoreLocation"),
+                .linkedFramework("WebKit"),
+            ]
         ),
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )

@@ -15,21 +15,21 @@ struct SettingsView: View {
     @State private var historyError: String?
     @State private var cookieNotice: String?
 
-    @AppStorage("player.longPress") private var longPress = "speed2"
-    @AppStorage("player.doubleTap") private var doubleTap = 10
-    @AppStorage("player.dragSpan") private var dragSpan = 180
-    @AppStorage("player.autoHide") private var autoHide = 4
+    @ObservedObject private var gestureStore = PlaybackGestureStore.shared
+
     @AppStorage("player.resume") private var resumeEnabled = true
-    @AppStorage("player.promptStart") private var promptStart = true
-    @AppStorage("player.vodSegment") private var vodSegment = 2.0
-    @AppStorage("player.hardware") private var hardware = true
     /// 播放模式（关闭 / 顺序 / 列表循环 / 单集循环 / 随机）
-    @AppStorage("player.playMode") private var playModeRaw = PlaybackPlayMode.off.rawValue
-    /// 字幕字号缩放（持久化，播放器和播放选项面板共用）
-    @AppStorage("player.subtitleScale") private var subtitleScale = 1.0
+    @AppStorage(PlaybackPreferenceKeys.playMode) private var playModeRaw = PlaybackPlayMode.off.rawValue
     /// 自动跳过片头 / 片尾的秒数（0 = 关闭）
     @AppStorage("player.skipIntro") private var skipIntro = 0
     @AppStorage("player.skipOutro") private var skipOutro = 0
+
+    @State private var decoding = VideoDecoding.saved
+    @State private var readahead = ReadaheadLevel.saved
+    @State private var cacheStorageMode = CacheStorageMode.saved
+    @State private var automaticHDR = UserDefaults.standard.object(forKey: PlaybackHDR.preferenceKey) as? Bool ?? true
+    @State private var subtitleStyle = SubtitleStyle.saved
+    @State private var autoOnlineSubtitle = OnlineSubtitlePrefs.autoMatchEnabled
 
     private var historyStore: PlaybackHistoryStore { .shared }
 
@@ -71,32 +71,16 @@ struct SettingsView: View {
             }
 
             Section {
-                Picker("长按画面", selection: $longPress) {
-                    Text("2× 倍速").tag("speed2")
-                    Text("3× 倍速").tag("speed3")
-                    Text("关闭").tag("none")
+                NavigationLink {
+                    PlaybackGestureSettingsView()
+                } label: {
+                    LabeledContent("播放手势", value: gestureStore.settings.summaryText)
                 }
-                Picker("双击快进 / 快退", selection: $doubleTap) {
-                    Text("5 秒").tag(5)
-                    Text("10 秒").tag(10)
-                    Text("15 秒").tag(15)
-                    Text("30 秒").tag(30)
-                }
-                Picker("全屏拖动进度", selection: $dragSpan) {
-                    Text("90 秒").tag(90)
-                    Text("180 秒").tag(180)
-                    Text("300 秒").tag(300)
-                }
-                Picker("控制条自动隐藏", selection: $autoHide) {
-                    Text("2 秒").tag(2)
-                    Text("4 秒").tag(4)
-                    Text("8 秒").tag(8)
-                    Text("不隐藏").tag(0)
-                }
+                Toggle("断点续播", isOn: $resumeEnabled)
             } header: {
                 Text("播放器")
             } footer: {
-                Text("手势：单击画面显示/隐藏控制条；双击左/右半屏快退/快进；横向拖动进度条区域调进度（全屏拖动幅度见上）；长按画面临时加速、松手恢复；纵向拖动左半屏调亮度、右半屏调音量。")
+                Text("手势设置与播放器实时共享（分区双击、长按倍速与上滑锁定、横滑灵敏度、左右滑亮度音量、双指捏合、竖屏防误触等）。")
             }
 
             Section {
@@ -112,27 +96,71 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("断点续播", isOn: $resumeEnabled)
-                Toggle("快速起播", isOn: $promptStart)
-                Picker("首段切片", selection: $vodSegment) {
-                    Text("1 秒").tag(1.0)
-                    Text("2 秒").tag(2.0)
-                    Text("4 秒").tag(4.0)
+                Picker("视频解码", selection: Binding(
+                    get: { decoding },
+                    set: { value in
+                        decoding = value
+                        VideoDecoding.saved = value
+                    }
+                )) {
+                    ForEach(VideoDecoding.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
                 }
-                Toggle("硬件解码", isOn: $hardware)
+                Picker("提前缓存", selection: Binding(
+                    get: { readahead },
+                    set: { value in
+                        readahead = value
+                        ReadaheadLevel.saved = value
+                    }
+                )) {
+                    ForEach(ReadaheadLevel.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                }
+                Picker("缓存上限", selection: Binding(
+                    get: { cacheStorageMode },
+                    set: { value in
+                        cacheStorageMode = value
+                        CacheStorageMode.saved = value
+                    }
+                )) {
+                    ForEach(CacheStorageMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                Toggle("自动 HDR", isOn: Binding(
+                    get: { automaticHDR },
+                    set: { value in
+                        automaticHDR = value
+                        UserDefaults.standard.set(value, forKey: PlaybackHDR.preferenceKey)
+                    }
+                ))
             } header: {
-                Text("播放性能")
+                Text("播放性能与画面")
             } footer: {
-                Text("快速起播：缓冲到约 1.5 秒且网速足够时立即开始，不等系统自己评估链路。首段切片越短，起播和拖动响应越快，但请求数更多。关闭硬件解码会强制软件解码，仅在遇到花屏时使用，更耗电。以上设置在下一次打开播放页时生效。")
+                Text("默认优先使用 VideoToolbox 硬解码；仅在花屏或兼容异常时切到软解码。提前缓存与缓存上限会在播放时生效（使用蜂窝流量时自动收敛为 1 分钟，退出播放后自动清理）。关闭自动 HDR 将强制映射为 SDR 输出。")
             }
 
             Section {
-                Picker("字幕字号", selection: $subtitleScale) {
-                    Text("小").tag(0.85)
-                    Text("标准").tag(1.0)
-                    Text("大").tag(1.2)
-                    Text("特大").tag(1.4)
+                Picker("字幕样式", selection: Binding(
+                    get: { subtitleStyle },
+                    set: { value in
+                        subtitleStyle = value
+                        SubtitleStyle.saved = value
+                    }
+                )) {
+                    ForEach(SubtitleStyle.allCases) { style in
+                        Text(style.title).tag(style)
+                    }
                 }
+                Toggle("自动匹配在线字幕", isOn: Binding(
+                    get: { autoOnlineSubtitle },
+                    set: { value in
+                        autoOnlineSubtitle = value
+                        OnlineSubtitlePrefs.autoMatchEnabled = value
+                    }
+                ))
                 Picker("跳过片头", selection: $skipIntro) {
                     ForEach([0, 15, 30, 45, 60, 90], id: \.self) { seconds in
                         Text(seconds == 0 ? "关闭" : "\(seconds) 秒").tag(seconds)
@@ -146,7 +174,7 @@ struct SettingsView: View {
             } header: {
                 Text("字幕与跳过")
             } footer: {
-                Text("从片头开始播放时自动跳到设定的片头秒数；播到距结尾设定秒数时直接跳到结尾（续播和手动拖动不受影响）。")
+                Text("字幕样式作用于纯文字字幕（ASS 特效字幕保留自带样式）。从片头开始播放时自动跳过设定秒数；播到距结尾设定秒数时，若开启连播将自动切下一集或单集重播，否则暂停在片尾（「定时关闭：本集结束」优先于跳过片尾）。")
             }
 
             Section {
@@ -200,9 +228,15 @@ struct SettingsView: View {
         .navigationTitle("设置")
         .onAppear {
             if tests.isEmpty { tests = Cipher115.selfTest() }
-            // 设置页显示的历史条数先同步当前账号
+            // 设置页显示的历史条数与 HPlayer 实时偏好先同步
             historyStore.reload()
             PlaybackPreferenceKeys.migrateIfNeeded()
+            decoding = VideoDecoding.saved
+            readahead = ReadaheadLevel.saved
+            cacheStorageMode = CacheStorageMode.saved
+            automaticHDR = UserDefaults.standard.object(forKey: PlaybackHDR.preferenceKey) as? Bool ?? true
+            subtitleStyle = SubtitleStyle.saved
+            autoOnlineSubtitle = OnlineSubtitlePrefs.autoMatchEnabled
         }
         .confirmationDialog("\(confirmationTitle)",
                             isPresented: Binding(get: { confirmation != nil },
