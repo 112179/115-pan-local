@@ -1,8 +1,10 @@
 name: Publish xtool IPA to Release
 
-# 发布流程：现在直接从 VPS / CLI 构建、后处理并上传到 GitHub Release，不再通过 GitHub Actions 自动触发。
-# 本工作流仅保留手动 workflow_dispatch 入口作为备用（不构建 App，只下载已构建产物校验并发布）。
+# 发布流程：VPS xtool 构建并后处理，再推送 tag vX.Y.Z 触发本工作流下载校验并发布到 GitHub Release。
+# 本工作流不构建 App，只下载已构建产物校验并上传。
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
