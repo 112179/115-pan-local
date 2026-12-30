@@ -635,15 +635,13 @@ struct BrowserList: View {
 
     private var playerPresentedList: some View {
         overlayedList
-            .fullScreenCover(item: $target, onDismiss: {
-                // 播放页真正关闭（不是切集）时清空队列
-                if target == nil {
-                    playlistBridge.reset()
-                }
-            }) { item in
-                // `.id(item.id)`：切集时换一个新的 PlayerTarget（新 UUID），播放页连同旧播放器一起销毁
-                // （onDisappear 里 stopPlayback + 保存进度），新播放页用这次重新解析的直链重新起播。
+            .playerWindow(item: $target) { item in
+                // `.id(item.id)`：换集时生成新的 PlayerTarget，播放页连同旧播放器一起重建。
                 playerCover(for: item)
+            }
+            .onChange(of: target == nil) { _, isNil in
+                // 播放页真正关闭时清空队列
+                if isNil { playlistBridge.reset() }
             }
     }
 

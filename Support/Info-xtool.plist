@@ -5,14 +5,18 @@
 	<key>CFBundleDisplayName</key>
 	<string>115 云下载 Local</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.10.8</string>
+	<string>1.11.0</string>
 	<key>CFBundleVersion</key>
-	<string>49</string>
+	<string>51</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleLocalizations</key>
 	<array>
 		<string>zh-Hans</string>
+	</array>
+	<key>UIAppFonts</key>
+	<array>
+		<string>HPlayerIcons.ttf</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
