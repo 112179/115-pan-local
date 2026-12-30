@@ -52,11 +52,26 @@ final class WebUserScriptGMStore {
     private let defaults = UserDefaults.standard
     private let storageKey = "webBrowser.userScriptGM"
     private var map: [String: [String: String]] = [:]
+    private var pendingPersistTask: Task<Void, Never>?
+    private var isDirty = false
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     private init() {
         if let data = defaults.data(forKey: storageKey),
            let decoded = try? JSONDecoder().decode([String: [String: String]].self, from: data) {
             map = decoded
+        }
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            UIApplication.willResignActiveNotification,
+            UIApplication.willTerminateNotification,
+        ]
+        lifecycleObservers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.flush()
+                }
+            }
         }
     }
 
@@ -67,25 +82,39 @@ final class WebUserScriptGMStore {
     func set(scriptID: String, key: String, rawJSON: String) {
         guard !scriptID.isEmpty, !key.isEmpty else { return }
         map[scriptID, default: [:]][key] = rawJSON
-        persist()
+        schedulePersist()
     }
 
     func remove(scriptID: String, key: String) {
         guard !scriptID.isEmpty, !key.isEmpty else { return }
         map[scriptID]?.removeValue(forKey: key)
         if map[scriptID]?.isEmpty == true { map.removeValue(forKey: scriptID) }
-        persist()
+        schedulePersist()
     }
 
     func removeAll(scriptID: String) {
         guard !scriptID.isEmpty else { return }
         map.removeValue(forKey: scriptID)
-        persist()
+        schedulePersist()
     }
 
-    private func persist() {
+    func flush() {
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
+        guard isDirty else { return }
+        isDirty = false
         if let data = try? JSONEncoder().encode(map) {
             defaults.set(data, forKey: storageKey)
+        }
+    }
+
+    private func schedulePersist() {
+        isDirty = true
+        pendingPersistTask?.cancel()
+        pendingPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flush()
         }
     }
 }
@@ -141,6 +170,36 @@ enum UserScriptParser {
 // MARK: - @match 匹配
 
 enum UserScriptMatcher {
+    private final class RegexCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: NSRegularExpression] = [:]
+
+        func regex(for pattern: String) -> NSRegularExpression? {
+            lock.lock()
+            if let cached = entries[pattern] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+            guard let compiled = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+                return nil
+            }
+            lock.lock()
+            if entries.count > 256 { entries.removeAll(keepingCapacity: true) }
+            entries[pattern] = compiled
+            lock.unlock()
+            return compiled
+        }
+    }
+
+    private static let regexCache = RegexCache()
+
+    private static func matchesRegex(_ pattern: String, in target: String) -> Bool {
+        guard let regex = regexCache.regex(for: pattern) else { return false }
+        let range = NSRange(location: 0, length: target.utf16.count)
+        return regex.firstMatch(in: target, options: [], range: range) != nil
+    }
+
     static func matches(url: URL, patterns: [String], excludes: [String]) -> Bool {
         let scheme = url.scheme?.lowercased() ?? ""
         guard scheme == "http" || scheme == "https" else { return false }
@@ -156,7 +215,7 @@ enum UserScriptMatcher {
         // /regex/ include 形式
         if trimmed.hasPrefix("/"), trimmed.hasSuffix("/"), trimmed.count > 2 {
             let body = String(trimmed.dropFirst().dropLast())
-            return target.range(of: body, options: [.regularExpression, .caseInsensitive]) != nil
+            return matchesRegex(body, in: target)
         }
         guard let schemeSep = trimmed.range(of: "://") else { return false }
         let schemePart = String(trimmed[..<schemeSep.lowerBound])
@@ -190,7 +249,7 @@ enum UserScriptMatcher {
         }
         let pathRegex = wildcardRegex(pathPart)
         let regex = "^" + schemeRegex + "://" + hostRegex + pathRegex + "$"
-        return target.range(of: regex, options: [.regularExpression, .caseInsensitive]) != nil
+        return matchesRegex(regex, in: target)
     }
 
     private static func wildcardRegex(_ value: String) -> String {
@@ -254,14 +313,74 @@ final class WebUserScriptsStore: ObservableObject {
         scripts.contains { $0.builtin && $0.name.contains("SHub") }
     }
 
-    private func load() {
-        guard let data = defaults.data(forKey: storageKey),
-              let list = try? JSONDecoder().decode([WebUserScript].self, from: data) else { return }
-        scripts = list
+    private static var scriptsDirectoryURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Pan115Local/UserScripts", isDirectory: true)
     }
 
-    private func save() {
-        if let data = try? JSONEncoder().encode(scripts) {
+    private func scriptFileURL(for id: UUID) -> URL? {
+        Self.scriptsDirectoryURL?.appendingPathComponent("\(id.uuidString).js")
+    }
+
+    private func readCodeFile(for id: UUID) -> String? {
+        guard let url = scriptFileURL(for: id),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func writeCodeFile(_ code: String, for id: UUID) {
+        guard let dir = Self.scriptsDirectoryURL,
+              let url = scriptFileURL(for: id),
+              let data = code.data(using: .utf8) else { return }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private func deleteCodeFile(for id: UUID) {
+        guard let url = scriptFileURL(for: id),
+              FileManager.default.fileExists(atPath: url.path) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func load() {
+        guard let data = defaults.data(forKey: storageKey),
+              var list = try? JSONDecoder().decode([WebUserScript].self, from: data) else { return }
+        var needsMigration = false
+        for index in list.indices {
+            if !list[index].code.isEmpty {
+                // 旧版 UserDefaults 内联了脚本正文：加载后立刻迁移到分离存储
+                needsMigration = true
+            } else if let fileCode = readCodeFile(for: list[index].id) {
+                list[index].code = fileCode
+            } else if list[index].builtin {
+                list[index].code = WebUserScriptsBuiltin.shubCode() ?? ""
+            }
+        }
+        scripts = list
+        if needsMigration {
+            save()
+        }
+    }
+
+    private func save(writeFiles: Bool = true) {
+        let builtinCode = writeFiles ? WebUserScriptsBuiltin.shubCode() : nil
+        var metadata: [WebUserScript] = []
+        metadata.reserveCapacity(scripts.count)
+        for script in scripts {
+            if writeFiles {
+                if script.builtin, let builtinCode, script.code == builtinCode {
+                    deleteCodeFile(for: script.id)
+                } else if !script.code.isEmpty {
+                    writeCodeFile(script.code, for: script.id)
+                } else {
+                    deleteCodeFile(for: script.id)
+                }
+            }
+            var entry = script
+            entry.code = ""
+            metadata.append(entry)
+        }
+        if let data = try? JSONEncoder().encode(metadata) {
             defaults.set(data, forKey: storageKey)
         }
     }
@@ -323,7 +442,7 @@ final class WebUserScriptsStore: ObservableObject {
         guard let index = scripts.firstIndex(where: { $0.id == script.id }) else { return }
         guard !scripts[index].matches.contains(pattern) else { return }
         scripts[index].matches.append(pattern)
-        save()
+        save(writeFiles: false)
     }
 
     @discardableResult
@@ -350,14 +469,17 @@ final class WebUserScriptsStore: ObservableObject {
     func setEnabled(_ script: WebUserScript, enabled: Bool) {
         guard let index = scripts.firstIndex(where: { $0.id == script.id }) else { return }
         scripts[index].enabled = enabled
-        save()
+        save(writeFiles: false)
     }
 
     func remove(at offsets: IndexSet) {
-        let removed = offsets.map { scripts[$0].id.uuidString }
+        let removed = offsets.map { scripts[$0].id }
         scripts.remove(atOffsets: offsets)
-        for id in removed { WebUserScriptGMStore.shared.removeAll(scriptID: id) }
-        save()
+        for id in removed {
+            deleteCodeFile(for: id)
+            WebUserScriptGMStore.shared.removeAll(scriptID: id.uuidString)
+        }
+        save(writeFiles: false)
     }
 
     func matchingScripts(for url: URL) -> [WebUserScript] {

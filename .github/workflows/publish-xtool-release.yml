@@ -1,12 +1,8 @@
 name: Publish xtool IPA to Release
 
-# 发布流程：先在 VPS 上用 xtool 构建并后处理，然后把
-# Pan115Local-<ver>-xtool-sdk26.ipa 与 .sha256 放到 ziliao.071028.xyz，
-# 再推送 tag vX.Y.Z；本工作流只下载已构建产物、校验后发布到 GitHub Release，
-# 不在这里构建 App。
+# 发布流程：现在直接从 VPS / CLI 构建、后处理并上传到 GitHub Release，不再通过 GitHub Actions 自动触发。
+# 本工作流仅保留手动 workflow_dispatch 入口作为备用（不构建 App，只下载已构建产物校验并发布）。
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:

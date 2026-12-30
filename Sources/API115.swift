@@ -65,10 +65,30 @@ struct DirectFile: Identifiable, Decodable {
     let pickcode: String
     let icon: String
 
+    static let videoExtensions: Set<String> = [
+        "mp4", "mkv", "avi", "mov", "m4v", "ts", "m2ts", "webm", "flv", "wmv",
+        "rmvb", "rm", "mpg", "mpeg", "3gp", "m3u8",
+    ]
+
+    /// 纯 Swift 快速提取小写扩展名（避免 NSString 桥接开销）
+    static func lowercaseExtension(of fileName: String) -> String {
+        let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let dot = trimmed.lastIndex(of: ".") else { return "" }
+        let nameStart: String.Index
+        if let slash = trimmed.lastIndex(of: "/") {
+            guard dot > slash else { return "" }
+            nameStart = trimmed.index(after: slash)
+        } else {
+            nameStart = trimmed.startIndex
+        }
+        guard dot > nameStart else { return "" }
+        let extStart = trimmed.index(after: dot)
+        guard extStart < trimmed.endIndex else { return "" }
+        return trimmed[extStart...].lowercased()
+    }
+
     var isVideo: Bool {
-        let ext = (name as NSString).pathExtension.lowercased()
-        return ["mp4", "mkv", "avi", "mov", "m4v", "ts", "m2ts", "webm", "flv", "wmv",
-                "rmvb", "rm", "mpg", "mpeg", "3gp", "m3u8"].contains(ext)
+        Self.videoExtensions.contains(Self.lowercaseExtension(of: name))
     }
 }
 
@@ -494,8 +514,7 @@ struct API115 {
         if LogViewerView.isOpen {
             DebugLog.shared.recordTasks(stat: stat, page: page, raw: list)
         } else {
-            let pageKeys = Set(list.flatMap { $0.keys }).sorted()
-            DebugLog.shared.log("tasks", "stat=\(stat) page=\(page) count=\(list.count) keys=[\(pageKeys.joined(separator: ","))]")
+            DebugLog.shared.log("tasks", "stat=\(stat) page=\(page) count=\(list.count)")
         }
 
         var result: [DirectTask] = []
