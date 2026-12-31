@@ -1,3 +1,4 @@
+import Combine
 import MediaPlayer
 import SwiftUI
 import UIKit
@@ -162,6 +163,8 @@ final class PlayerWindowController {
     private var inWindowSessionActive = false
     /// 每次进入或退出 fullScreenCover 会话加一：取消尚未执行的延迟转屏或退场兜底任务
     private var inWindowSessionID = 0
+    /// 挂起的进场自动横屏任务，便于用户手动点击或退出时立即取消
+    private var inWindowAutoLandscapeTask: Task<Void, Never>?
     /// 标记 fullScreenCover 会话是否调用了 beginGeneratingDeviceOrientationNotifications，确保成对释放
     private var inWindowGeneratingOrientation = false
     /// 最近一次打开播放器的转屏过程和主线程卡顿，附在「复制播放诊断信息」里，真机排查不用开调试文字。
@@ -229,6 +232,8 @@ final class PlayerWindowController {
         // 上一次横屏关闭还在收尾（黑屏里转竖屏中）：直接撤掉它，还藏着的主窗口交给这一次
         abandonExit()
         if inWindowSessionActive {
+            inWindowAutoLandscapeTask?.cancel()
+            inWindowAutoLandscapeTask = nil
             inWindowSessionActive = false
             inWindowSessionID += 1
             endInWindowDeviceOrientation()
@@ -303,6 +308,8 @@ final class PlayerWindowController {
     /// 播放页里的「横屏 / 竖屏」按钮
     func setLandscape(_ landscape: Bool) {
         if window == nil {
+            inWindowAutoLandscapeTask?.cancel()
+            inWindowAutoLandscapeTask = nil
             PlayerOrientation.setLandscape(landscape)
             return
         }
@@ -321,11 +328,15 @@ final class PlayerWindowController {
     // MARK: 默认路径：fullScreenCover + PlayerOrientation（复用 v1.10.9）
 
     /// 进入 `fullScreenCover` 播放会话：保留全部 HPlayer 播放内核与 UI，
-    /// 方向控制直接委托给 v1.10.9 已验证的 `PlayerOrientation`。
+    /// 方向控制委托给 `PlayerOrientation`（真实横屏优先 + KVC 探测 + UIKit 容器旋转兜底）。
     func enterInWindowPlayback(landscape: Bool) {
         abandonExit()
+        inWindowAutoLandscapeTask?.cancel()
+        inWindowAutoLandscapeTask = nil
+        PlayerOrientationState.shared.exitPseudoLandscape()
         inWindowSessionActive = true
         inWindowSessionID += 1
+        let session = inWindowSessionID
         blackCutAt = nil
         pendingDebug = []
         log = []
@@ -340,14 +351,29 @@ final class PlayerWindowController {
             "mode=fullScreenCover isContainer=\(RuntimeEnvironment.isContainer) wantLandscape=\(landscape) scene=\(sceneOri)"
         )
         debug("打开(cover) isContainer=\(RuntimeEnvironment.isContainer) wantLandscape=\(landscape) scene=\(sceneOri)")
-        // 复刻 v1.10.9 LocalPlayerView.onAppear：先放开全方向，避免在 fullScreenCover 模态转场中途强发几何更新
+        // t=0ms：先解锁全方向并匹配当前物理握持方向，不与 fullScreenCover 350ms 模态转场争抢
         PlayerOrientation.allowAll()
         PlayerOrientation.matchDevice()
+
+        // 若调用方要求横屏起播（startsInLandscape == true），等模态转场完全落定（420ms）后主动请求横屏全屏；
+        // 原生 iOS / Gnoix 经典单开 → 真横屏；Gnoix 多任务 Code=101 → KVC 探测后自动切入 UIKit 容器旋转全屏。
+        if landscape {
+            inWindowAutoLandscapeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 420_000_000)
+                guard !Task.isCancelled, let self,
+                      self.inWindowSessionActive,
+                      self.inWindowSessionID == session,
+                      self.window == nil else { return }
+                PlayerOrientation.enterInitialLandscapeIfNeeded()
+            }
+        }
     }
 
     /// 退出 `fullScreenCover` 播放会话（幂等）：
-    /// 可在 `willClose()`（提前在 310ms 淡出期间转回竖屏）与 `onDisappear`（兜底清理）中重复调用。
+    /// 可在 `willClose()` 与 `onDisappear`（兜底清理）中重复调用。
     func exitInWindowPlayback() {
+        inWindowAutoLandscapeTask?.cancel()
+        inWindowAutoLandscapeTask = nil
         let wasActive = inWindowSessionActive
         inWindowSessionActive = false
         inWindowSessionID += 1
@@ -359,9 +385,10 @@ final class PlayerWindowController {
         // 仍有独立 PlayerWindow（或退场黑屏窗口）接管方向时，不越权改动全局锁
         guard window == nil, exitingWindow == nil else { return }
         let needForce = PlayerOrientation.isLandscape
-        guard wasActive || needForce || AppDelegate.orientationLock != .portrait else { return }
-        DebugLog.shared.recordOrientation("exit", "forcePortrait=\(needForce)")
-        PlayerOrientation.apply(.portrait, force: needForce)
+        let wasPseudo = PlayerOrientationState.shared.isPseudoLandscape
+        guard wasActive || needForce || wasPseudo || AppDelegate.orientationLock != .portrait else { return }
+        DebugLog.shared.recordOrientation("exit", "forcePortrait=\(needForce) wasPseudo=\(wasPseudo)")
+        PlayerOrientation.resetOnExit(forcePortrait: needForce)
     }
 
     private func beginInWindowDeviceOrientation() {
@@ -404,6 +431,13 @@ final class PlayerWindowController {
     @discardableResult
     func willClose() -> Bool {
         if window == nil {
+            inWindowAutoLandscapeTask?.cancel()
+            inWindowAutoLandscapeTask = nil
+            if PlayerOrientationState.shared.isPseudoLandscape && !PlayerOrientation.isLandscape {
+                // 保持 UIKit 旋转态完成 300ms closeFade，真正复位留到 onDisappear -> exitInWindowPlayback()
+                AppDelegate.orientationLock = .portrait
+                return false
+            }
             // fullScreenCover 模式：委托 PlayerOrientation 切回竖屏；
             // 返回 false 让播放页走 310ms 淡出遮挡转竖屏后再 dismiss()，与 v1.10.9 时序一致。
             exitInWindowPlayback()
@@ -947,9 +981,170 @@ extension EnvironmentValues {
     }
 }
 
+/// 纯 UIKit 旋转容器（零 SwiftUI .rotationEffect，零新增非弱 SwiftUICore 符号）。
+/// 当系统/宿主拒绝真实转屏（Code=101）时，通过交换子 UIHostingController 的 bounds (H×W)
+/// 并施加 CGAffineTransform(rotationAngle: ±π/2) 实现完整横屏全屏播放。
+final class PlayerRotatableContainerViewController: UIViewController {
+    private let hostingController: UIHostingController<AnyView>
+    private var pseudoAngle: CGFloat = 0
+    private var cancellable: AnyCancellable?
+    private var lastPublishedInsets = EdgeInsets()
+
+    init(rootView: AnyView) {
+        self.hostingController = UIHostingController(rootView: rootView)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var childForStatusBarHidden: UIViewController? { hostingController }
+    override var childForStatusBarStyle: UIViewController? { hostingController }
+    override var childForHomeIndicatorAutoHidden: UIViewController? { hostingController }
+    override var childForScreenEdgesDeferringSystemGestures: UIViewController? { hostingController }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        view.clipsToBounds = true
+
+        addChild(hostingController)
+        hostingController.view.backgroundColor = .clear
+        // 由 viewDidLayoutSubviews 直接管理 bounds/center/transform，关闭 autoresizing 避免与非单位矩阵冲突
+        hostingController.view.translatesAutoresizingMaskIntoConstraints = true
+        hostingController.view.autoresizingMask = []
+        view.addSubview(hostingController.view)
+        hostingController.didMove(toParent: self)
+
+        pseudoAngle = PlayerOrientationState.shared.pseudoAngle
+        cancellable = PlayerOrientationState.shared.$pseudoAngle
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] newAngle in
+                self?.setPseudoAngle(newAngle, animated: true)
+            }
+    }
+
+    func updateRootView(_ rootView: AnyView, userInterfaceStyle: UIUserInterfaceStyle) {
+        if hostingController.overrideUserInterfaceStyle != userInterfaceStyle {
+            hostingController.overrideUserInterfaceStyle = userInterfaceStyle
+        }
+        hostingController.rootView = rootView
+    }
+
+    private func setPseudoAngle(_ angle: CGFloat, animated: Bool) {
+        guard abs(angle - pseudoAngle) > 0.01 else { return }
+        if view.bounds.width > view.bounds.height && abs(angle) > 0.01 {
+            pseudoAngle = 0
+            DispatchQueue.main.async { PlayerOrientation.clearPseudoLandscapeIfNeeded() }
+            return
+        }
+        pseudoAngle = angle
+        let apply = {
+            self.layoutHostedView()
+            self.hostingController.view.layoutIfNeeded()
+        }
+        if animated && view.window != nil && !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
+                apply()
+            }
+        } else {
+            apply()
+        }
+        publishRotatedSafeAreaIfNeeded()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // 核心不变量：一旦真实窗口尺寸已经横屏，同步清零 UIKit 旋转，数学上杜绝 90°+90° 双重旋转
+        let isRealLandscape = view.bounds.width > view.bounds.height
+        if isRealLandscape && abs(pseudoAngle) > 0.01 {
+            pseudoAngle = 0
+            DispatchQueue.main.async { PlayerOrientation.clearPseudoLandscapeIfNeeded() }
+        }
+        layoutHostedView()
+        publishRotatedSafeAreaIfNeeded()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        publishRotatedSafeAreaIfNeeded()
+    }
+
+    private func layoutHostedView() {
+        let size = view.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        let isPseudo = abs(pseudoAngle) > 0.01 && size.width <= size.height
+        let targetSize = isPseudo ? CGSize(width: size.height, height: size.width) : size
+        hostingController.view.transform = isPseudo ? CGAffineTransform(rotationAngle: pseudoAngle) : .identity
+        hostingController.view.bounds = CGRect(origin: .zero, size: targetSize)
+        hostingController.view.center = CGPoint(x: size.width / 2, y: size.height / 2)
+    }
+
+    /// 计算容器在屏幕/窗口中的有效安全区，并按 pseudoAngle (+90°/-90°) 旋转映射给 SwiftUI 布局层
+    private func publishRotatedSafeAreaIfNeeded() {
+        let isPseudo = abs(pseudoAngle) > 0.01 && view.bounds.width <= view.bounds.height
+        guard isPseudo else {
+            lastPublishedInsets = EdgeInsets()
+            return
+        }
+        let base = effectiveBaseSafeArea()
+        let mapped: EdgeInsets
+        if pseudoAngle < 0 {
+            // -90°（逆时针，landscapeLeft）：原 top(灵动岛)→trailing，原 bottom(Home条)→leading
+            mapped = EdgeInsets(top: base.left, leading: base.bottom, bottom: base.right, trailing: base.top)
+        } else {
+            // +90°（顺时针，landscapeRight）：原 top(灵动岛)→leading，原 bottom(Home条)→trailing
+            mapped = EdgeInsets(top: base.right, leading: base.top, bottom: base.left, trailing: base.bottom)
+        }
+        let changed = abs(mapped.top - lastPublishedInsets.top) > 0.5
+            || abs(mapped.leading - lastPublishedInsets.leading) > 0.5
+            || abs(mapped.bottom - lastPublishedInsets.bottom) > 0.5
+            || abs(mapped.trailing - lastPublishedInsets.trailing) > 0.5
+        guard changed else { return }
+        lastPublishedInsets = mapped
+        DispatchQueue.main.async {
+            PlayerOrientationState.shared.pseudoSafeAreaInsets = mapped
+        }
+    }
+
+    /// 若容器本身 safeAreaInsets 为 0（例如被 SwiftUI ignoresSafeArea 吞掉），则从 window.safeAreaInsets 按实际交集回推
+    private func effectiveBaseSafeArea() -> UIEdgeInsets {
+        let own = view.safeAreaInsets
+        if own.top > 0 || own.bottom > 0 || own.left > 0 || own.right > 0 { return own }
+        guard let window = view.window else { return .zero }
+        let frameInWindow = view.convert(view.bounds, to: window)
+        let wBounds = window.bounds
+        let wSafe = window.safeAreaInsets
+        return UIEdgeInsets(
+            top: max(0, wSafe.top - frameInWindow.minY),
+            left: max(0, wSafe.left - frameInWindow.minX),
+            bottom: max(0, wSafe.bottom - (wBounds.maxY - frameInWindow.maxY)),
+            right: max(0, wSafe.right - (wBounds.maxX - frameInWindow.maxX))
+        )
+    }
+}
+
+private struct PlayerRotatableContainer: UIViewControllerRepresentable {
+    let rootView: AnyView
+    let colorScheme: ColorScheme
+
+    func makeUIViewController(context: Context) -> PlayerRotatableContainerViewController {
+        let vc = PlayerRotatableContainerViewController(rootView: rootView)
+        vc.updateRootView(rootView, userInterfaceStyle: colorScheme == .light ? .light : .dark)
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: PlayerRotatableContainerViewController, context: Context) {
+        uiViewController.updateRootView(rootView, userInterfaceStyle: colorScheme == .light ? .light : .dark)
+    }
+}
+
 private struct PlayerFullScreenCoverContent<Inner: View>: View {
     let landscape: Bool?
     let inner: () -> Inner
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var hostScheme
+    @ObservedObject private var orientationState = PlayerOrientationState.shared
 
     init(landscape: Bool?, @ViewBuilder inner: @escaping () -> Inner) {
         self.landscape = landscape
@@ -957,18 +1152,29 @@ private struct PlayerFullScreenCoverContent<Inner: View>: View {
     }
 
     var body: some View {
-        inner()
-            .hudHost(.player)
-            // 显式置 nil，让 LocalPlayerView.closePlayer() 走标准 @Environment(\.dismiss)
-            .environment(\.dismissPlayerWindow, nil)
-            .onAppear {
-                PlayerWindowController.shared.enterInWindowPlayback(
-                    landscape: landscape ?? PlayerWindowController.startsInLandscape
-                )
-            }
-            .onDisappear {
-                PlayerWindowController.shared.exitInWindowPlayback()
-            }
+        PlayerRotatableContainer(
+            rootView: AnyView(
+                inner()
+                    .hudHost(.player)
+                    .environment(\.colorScheme, hostScheme)
+                    // 显式桥接外层 fullScreenCover 的 dismiss，使 LocalPlayerView.closePlayer() 正常关闭
+                    .environment(\.dismissPlayerWindow, { dismiss() })
+            ),
+            colorScheme: hostScheme
+        )
+        .ignoresSafeArea()
+        // 把状态栏 / 底边手势延迟 / Home 指示条同步挂在 fullScreenCover 外层宿主上
+        .statusBarHidden(orientationState.isFullscreenChrome)
+        .defersSystemGestures(on: orientationState.isFullscreenChrome ? .bottom : [])
+        .persistentSystemOverlays(orientationState.hidesSystemOverlays ? .hidden : .automatic)
+        .onAppear {
+            PlayerWindowController.shared.enterInWindowPlayback(
+                landscape: landscape ?? PlayerWindowController.startsInLandscape
+            )
+        }
+        .onDisappear {
+            PlayerWindowController.shared.exitInWindowPlayback()
+        }
     }
 }
 

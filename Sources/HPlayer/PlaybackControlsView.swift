@@ -322,6 +322,7 @@ struct PlaybackControlsView: View {
     @StateObject private var diagnosticsCopier = CopyFeedback()
     /// 播放器窗口当前是不是横屏（给状态栏和系统手势用，它们在 GeometryReader 外面）
     @State private var isLandscapeWindow = !PlayerWindowController.usesFullScreenCover && PlayerWindowController.startsInLandscape
+    @ObservedObject private var orientationState = PlayerOrientationState.shared
     /// 正在柔和关闭：整个播放页淡出并轻轻缩小
     @State private var closeFade = false
     @State private var infoTab: PlayerInfoTab = .intro
@@ -366,7 +367,9 @@ struct PlaybackControlsView: View {
         // 外层读系统安全区；里层铺满整块屏幕（含安全区）拿到真实的屏幕大小。
         // 播放器在独立窗口里，横竖屏就是窗口的真实方向：宽大于高就是横屏。
         GeometryReader { geometry in
-            let systemInsets = geometry.safeAreaInsets
+            let systemInsets = orientationState.isPseudoLandscape
+                ? orientationState.pseudoSafeAreaInsets
+                : geometry.safeAreaInsets
             GeometryReader { full in
                 let landscape = full.size.width > full.size.height
                 let layoutSize = full.size
@@ -445,9 +448,14 @@ struct PlaybackControlsView: View {
                 .scaleEffect(closeFade ? 0.96 : 1)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsBoostPill)
                 // onChange 不管初始值：窗口没能转成横屏（系统拒绝）时，状态栏和系统手势也要按真实方向来
-                .onAppear { isLandscapeWindow = landscape }
+                .onAppear {
+                    isLandscapeWindow = landscape
+                    orientationState.isFullscreenChrome = landscape
+                    orientationState.hidesSystemOverlays = !controlsVisible
+                }
                 .onChange(of: landscape) { isLandscape in
                     isLandscapeWindow = isLandscape
+                    orientationState.isFullscreenChrome = isLandscape
                     popover = nil
                     showPortraitMore = false
                     quickMenu = nil
@@ -456,7 +464,10 @@ struct PlaybackControlsView: View {
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 }
                 // 控制栏收起时弹出层跟着收起，不会留一个看不见的弹出层挡住自动隐藏
-                .onChange(of: controlsVisible) { if !$0 { popover = nil; showPortraitMore = false } }
+                .onChange(of: controlsVisible) { visible in
+                    orientationState.hidesSystemOverlays = !visible
+                    if !visible { popover = nil; showPortraitMore = false }
+                }
             }
             .ignoresSafeArea()
         }
@@ -1825,6 +1836,7 @@ struct PlaybackControlsView: View {
                     longPressDuration: 0.30,
                     allowSimultaneousPanWithLongPress: !boostLocked && gestureSettings.longPressExtra == .slideToSeek,
                     pinchEnabled: gestureSettings.pinchAction != .off,
+                    useViewBoundsForEdges: orientationState.isPseudoLandscape,
                     onTap: handleSingleTap,
                     onDoubleTapAt: handleDoubleTap,
                     onBoost: setBoost,

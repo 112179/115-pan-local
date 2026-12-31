@@ -1,5 +1,38 @@
+import Combine
 import SwiftUI
 import UIKit
+
+/// 纯状态对象（零 SwiftUI 视图修饰符，零新增外部符号）：
+/// 仅在系统/宿主拒绝真实转屏（"UISceneErrorDomain" Code=101/100 且 KVC 无效）时激活 UIKit 容器旋转。
+@MainActor
+final class PlayerOrientationState: ObservableObject {
+    static let shared = PlayerOrientationState()
+
+    /// 0 = 正常（不旋转）；+.pi/2 = landscapeRight（灵动岛在左）；-.pi/2 = landscapeLeft
+    @Published private(set) var pseudoAngle: CGFloat = 0
+    /// 由 PlayerRotatableContainerViewController 从未旋转容器安全区精确映射而来
+    @Published var pseudoSafeAreaInsets: EdgeInsets = EdgeInsets()
+    /// 同步给外层 fullScreenCover 宿主的系统状态栏 / 底边手势 / Home 指示条控制
+    @Published var isFullscreenChrome: Bool = false
+    @Published var hidesSystemOverlays: Bool = false
+
+    var isPseudoLandscape: Bool { abs(pseudoAngle) > 0.01 }
+
+    func enterPseudoLandscape(radians: CGFloat = .pi / 2) {
+        if abs(pseudoAngle - radians) > 0.01 {
+            pseudoAngle = radians
+        }
+    }
+
+    func exitPseudoLandscape() {
+        if abs(pseudoAngle) > 0.01 {
+            pseudoAngle = 0
+        }
+        if pseudoSafeAreaInsets != EdgeInsets() {
+            pseudoSafeAreaInsets = EdgeInsets()
+        }
+    }
+}
 
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate {
@@ -40,8 +73,14 @@ enum PlayerOrientation {
     private static var generation = 0
     /// 已经为哪一次 attempt 安排过重试（错误回调 + 0.5 秒核对只算一次重试）
     private static var retriedAttempt = -1
-    /// 挂起的重试任务
+    /// 挂起的重试或 KVC 探测任务
     private static var retryTask: Task<Void, Never>?
+    /// 挂起的 500ms 实际方向核对任务
+    private static var checkTask: Task<Void, Never>?
+    /// 当前 scene 生命周期内已确认「101/100 且 KVC 无效」的场景，后续切全屏 0ms 直达 UIKit 容器旋转
+    private static var deniedSceneID: ObjectIdentifier?
+    /// 当前播放会话是否发过 KVC 方向设置，退场时成对复位
+    private static var usedKVCInSession = false
 
     static func allowAll() {
         apply(.allButUpsideDown, force: false)
@@ -56,9 +95,50 @@ enum PlayerOrientation {
         toggle(currentlyLandscape: !landscape)
     }
 
+    static func preferredLandscapeMask() -> UIInterfaceOrientationMask {
+        UIDevice.current.orientation == .landscapeRight ? .landscapeLeft : .landscapeRight
+    }
+
+    static func preferredPseudoAngle() -> CGFloat {
+        UIDevice.current.orientation == .landscapeRight ? -.pi / 2 : .pi / 2
+    }
+
+    static func clearPseudoLandscapeIfNeeded() {
+        guard PlayerOrientationState.shared.isPseudoLandscape else { return }
+        DebugLog.shared.recordOrientation("pseudo", "cleared (real landscape active)")
+        PlayerOrientationState.shared.exitPseudoLandscape()
+    }
+
+    /// 退出播放页（onDisappear）彻底复位：退出 UIKit 旋转 + 复位 KVC + 锁回竖屏
+    static func resetOnExit(forcePortrait: Bool) {
+        PlayerOrientationState.shared.exitPseudoLandscape()
+        PlayerOrientationState.shared.isFullscreenChrome = false
+        PlayerOrientationState.shared.hidesSystemOverlays = false
+        if usedKVCInSession {
+            usedKVCInSession = false
+            UIDevice.current.setValue(UIInterfaceOrientation.portrait.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
+        apply(.portrait, force: forcePortrait)
+    }
+
+    /// 进入播放页完成模态转场后的自动横屏入口（不触发手动防抖）
+    static func enterInitialLandscapeIfNeeded() {
+        guard let scene = currentScene() else { return }
+        let state = PlayerOrientationState.shared
+        if interfaceOrientation(of: scene).isLandscape || state.isPseudoLandscape { return }
+        if deniedSceneID == ObjectIdentifier(scene) {
+            let angle = preferredPseudoAngle()
+            DebugLog.shared.recordOrientation("pseudo", "auto-enter angle=\(Int(angle * 180 / .pi)) (cached err101)")
+            state.enterPseudoLandscape(radians: angle)
+            return
+        }
+        apply(preferredLandscapeMask(), force: true)
+    }
+
     /// 切换横竖屏。
     /// - Parameter currentlyLandscape: 调用方画面的实际横屏状态（播放页传 `size.width > size.height`）；
-    ///   不传时回退到场景当前的界面方向。
+    ///   不传时回退到场景当前的界面方向（或伪横屏态）。
     static func toggle(currentlyLandscape: Bool? = nil) {
         guard let scene = currentScene() else {
             DebugLog.shared.recordOrientation("toggle", "no scene → ignored")
@@ -73,8 +153,31 @@ enum PlayerOrientation {
         }
         lastToggleAt = now
 
-        let landscape = currentlyLandscape ?? interfaceOrientation(of: scene).isLandscape
-        let target: UIInterfaceOrientationMask = landscape ? .portrait : .landscapeRight
+        let state = PlayerOrientationState.shared
+        let sceneIsLandscape = interfaceOrientation(of: scene).isLandscape
+        let landscape = currentlyLandscape ?? (sceneIsLandscape || state.isPseudoLandscape)
+
+        // 1) 当前处于 UIKit 伪横屏且点击退回竖屏 → 0ms 退出旋转，不发 requestGeometryUpdate
+        if landscape, state.isPseudoLandscape, !sceneIsLandscape {
+            DebugLog.shared.recordOrientation("pseudo", "exit (user toggle)")
+            state.exitPseudoLandscape()
+            apply(.allButUpsideDown, force: false)
+            return
+        }
+
+        // 2) 当前 scene 已确认 101+KVC 无效且点击进全屏 → 0ms 进入 UIKit 旋转
+        if !landscape, deniedSceneID == ObjectIdentifier(scene) {
+            generation += 1
+            retriedAttempt = -1
+            retryTask?.cancel(); retryTask = nil
+            checkTask?.cancel(); checkTask = nil
+            let angle = preferredPseudoAngle()
+            DebugLog.shared.recordOrientation("pseudo", "enter angle=\(Int(angle * 180 / .pi)) (cached err101)")
+            state.enterPseudoLandscape(radians: angle)
+            return
+        }
+
+        let target: UIInterfaceOrientationMask = landscape ? .portrait : preferredLandscapeMask()
         DebugLog.shared.recordOrientation("toggle", "currentlyLandscape=\(landscape) → target=\(maskName(target))")
         apply(target, force: true)
     }
@@ -86,8 +189,13 @@ enum PlayerOrientation {
         let interface = interfaceOrientation(of: scene)
 
         if device.isLandscape, !interface.isLandscape {
-            let mask: UIInterfaceOrientationMask = device == .landscapeLeft ? .landscapeLeft : .landscapeRight
-            apply(mask, force: true)
+            if deniedSceneID == ObjectIdentifier(scene) {
+                let angle = preferredPseudoAngle()
+                DebugLog.shared.recordOrientation("pseudo", "matchDevice angle=\(Int(angle * 180 / .pi)) (cached err101)")
+                PlayerOrientationState.shared.enterPseudoLandscape(radians: angle)
+                return
+            }
+            apply(preferredLandscapeMask(), force: true)
         } else if device.isPortrait, interface.isLandscape {
             apply(.portrait, force: true)
         }
@@ -115,12 +223,14 @@ enum PlayerOrientation {
     static func apply(_ mask: UIInterfaceOrientationMask, force: Bool) {
         DebugLog.shared.recordOrientation("apply", "target=\(maskName(mask)) force=\(force)")
         AppDelegate.orientationLock = mask
-        // 新请求作废之前挂起的重试（例如退出播放页强转竖屏后，旧的横屏重试不能再把页面转回去）
+        // 新请求作废之前挂起的重试与核对（例如退出播放页强转竖屏后，旧的横屏重试不能再把页面转回去）
         generation += 1
         let token = generation
         retriedAttempt = -1
         retryTask?.cancel()
         retryTask = nil
+        checkTask?.cancel()
+        checkTask = nil
 
         guard let scene = currentScene() else {
             DebugLog.shared.recordOrientation("apply", "target=\(maskName(mask)) force=\(force) no scene → aborted")
@@ -141,59 +251,128 @@ enum PlayerOrientation {
         }
     }
 
-    /// 发起第 `attempt` 次方向请求；失败或 0.5 秒后方向仍不符就延迟 0.25 秒重试，最多 2 次
+    /// 发起第 `attempt` 次方向请求；非 101 失败或 0.5 秒后方向仍不符就延迟 0.25 秒重试，最多 2 次
     private static func requestOrientation(_ mask: UIInterfaceOrientationMask,
                                            token: Int,
                                            attempt: Int) {
-        DebugLog.shared.recordOrientation("request", "target=\(maskName(mask)) attempt=\(attempt) token=\(token)")
         guard let scene = currentScene() else {
             DebugLog.shared.recordOrientation("request", "target=\(maskName(mask)) attempt=\(attempt) no scene → skipped")
             return
         }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
+        // 第 2 次尝试（attempt == 1）若请求单向横屏失败，放宽为 .landscape 增加原生/经典单开成功率
+        let reqMask: UIInterfaceOrientationMask = (attempt == 1 && !mask.contains(.portrait)) ? .landscape : mask
+        DebugLog.shared.recordOrientation("request", "target=\(maskName(reqMask)) attempt=\(attempt) token=\(token)")
+
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: reqMask)) { error in
             let nsError = error as NSError
             let domain = nsError.domain
             let code = nsError.code
-            // 用字符串字面量匹配，避免引入非弱外部符号 _UISceneErrorDomain
-            let isWindowingDenied = (domain == "UISceneErrorDomain") && (code == 101 || code == 100)
-            let message = String(describing: error)
-            if isWindowingDenied {
-                print("orientation update denied (\(domain) code=\(code)), skipping retry")
-            } else {
-                print("orientation update failed, retrying: \(message)")
-            }
+            let desc = nsError.localizedDescription
             // 回调可能不在主线程，回到主线程再判断（仅传递 Sendable 基础值）
             Task { @MainActor in
-                if isWindowingDenied {
-                    DebugLog.shared.recordOrientation(
-                        "error101",
-                        "target=\(maskName(mask)) attempt=\(attempt) code=\(code) 当前窗口模式禁止 requestGeometryUpdate；此模式下无法真实横屏，请使用 Gnoix 经典单开或物理旋转"
-                    )
-                    // 标记本轮已处理并取消挂起重试，避免 0.5 秒核对任务继续空转重试
-                    guard token == generation else { return }
-                    retriedAttempt = attempt
-                    retryTask?.cancel()
-                    retryTask = nil
-                    return
-                }
-                DebugLog.shared.recordOrientation("error", "target=\(maskName(mask)) attempt=\(attempt) \(message.prefix(120))")
-                retryOrientation(mask, token: token, attempt: attempt)
+                handleGeometryError(domain: domain, code: code, description: desc,
+                                    mask: mask, token: token, attempt: attempt)
             }
         }
         // 回调不一定触发（方向变更被系统吞掉时），0.5 秒后按实际方向核对一次
-        Task { @MainActor in
+        checkTask?.cancel()
+        checkTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard token == generation else {
-                DebugLog.shared.recordOrientation("check", "target=\(maskName(mask)) attempt=\(attempt) stale (generation changed) → ignored")
-                return
-            }
-            guard !isSatisfied(mask) else {
+            guard !Task.isCancelled, token == generation else { return }
+            if isSatisfied(mask) {
                 DebugLog.shared.recordOrientation("check", "target=\(maskName(mask)) attempt=\(attempt) satisfied")
                 return
             }
             DebugLog.shared.recordOrientation("check", "target=\(maskName(mask)) attempt=\(attempt) not satisfied → retry")
             retryOrientation(mask, token: token, attempt: attempt)
         }
+    }
+
+    private static func handleGeometryError(domain: String,
+                                            code: Int,
+                                            description: String,
+                                            mask: UIInterfaceOrientationMask,
+                                            token: Int,
+                                            attempt: Int) {
+        // 严格使用字符串字面量匹配，杜绝引入非弱外部符号 _UISceneErrorDomain
+        let isWindowingDenied = (domain == "UISceneErrorDomain") && (code == 101 || code == 100)
+        DebugLog.shared.recordOrientation(
+            "error",
+            "target=\(maskName(mask)) attempt=\(attempt) domain=\(domain) code=\(code) \(description.prefix(80))"
+        )
+        guard token == generation else { return }
+        guard isWindowingDenied else {
+            retryOrientation(mask, token: token, attempt: attempt)
+            return
+        }
+        // 立即短路 500ms 核对与无效重试
+        retriedAttempt = attempt
+        checkTask?.cancel()
+        checkTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+
+        let wantLandscape = !mask.contains(.portrait)
+        guard wantLandscape else {
+            AppDelegate.orientationLock = .portrait
+            return
+        }
+        guard let scene = currentScene() else {
+            AppDelegate.orientationLock = .allButUpsideDown
+            return
+        }
+        logSceneDiagnostics(scene)
+        guard !isSatisfied(mask) else { return }
+        attemptKVCFallbackThenPseudo(mask: mask, scene: scene, token: token)
+    }
+
+    /// Tier 2 → Tier 3：单次 KVC 探测（280ms），失败后恢复 orientationLock=.allButUpsideDown 并切入 UIKit 旋转全屏
+    private static func attemptKVCFallbackThenPseudo(mask: UIInterfaceOrientationMask,
+                                                     scene: UIWindowScene,
+                                                     token: Int) {
+        let rawTarget: Int = (mask == .landscapeLeft)
+            ? UIInterfaceOrientation.landscapeLeft.rawValue
+            : UIInterfaceOrientation.landscapeRight.rawValue
+        AppDelegate.orientationLock = mask
+        refreshControllers(in: scene)
+
+        usedKVCInSession = true
+        UIDevice.current.setValue(UIDeviceOrientation.unknown.rawValue, forKey: "orientation")
+        UIDevice.current.setValue(rawTarget, forKey: "orientation")
+        UIViewController.attemptRotationToDeviceOrientation()
+        DebugLog.shared.recordOrientation("kvc", "sent raw=\(rawTarget) target=\(maskName(mask))")
+
+        retryTask = Task { @MainActor [weak scene] in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled, token == generation else { return }
+            if isSatisfied(mask) {
+                DebugLog.shared.recordOrientation("kvc", "satisfied → real landscape")
+                return
+            }
+            // KVC 无效：缓存当前 scene、复位 KVC、恢复 .allButUpsideDown（不锁死物理旋转），切入 UIKit 容器旋转
+            UIDevice.current.setValue(UIInterfaceOrientation.portrait.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+            usedKVCInSession = false
+            AppDelegate.orientationLock = .allButUpsideDown
+            if let active = scene ?? currentScene() {
+                deniedSceneID = ObjectIdentifier(active)
+                refreshControllers(in: active)
+            }
+
+            let angle = preferredPseudoAngle()
+            DebugLog.shared.recordOrientation("pseudo", "enter angle=\(Int(angle * 180 / .pi)) (err101+kvc_failed)")
+            PlayerOrientationState.shared.enterPseudoLandscape(radians: angle)
+        }
+    }
+
+    private static func logSceneDiagnostics(_ scene: UIWindowScene) {
+        let iface = scene.effectiveGeometry.interfaceOrientation.rawValue
+        let device = UIDevice.current.orientation.rawValue
+        let boundsDesc = scene.windows.first { !$0.isHidden }.map { "\(Int($0.bounds.width))x\(Int($0.bounds.height))" } ?? "n/a"
+        DebugLog.shared.recordOrientation(
+            "scene",
+            "iface=\(iface) device=\(device) state=\(scene.activationState.rawValue) windows=\(scene.windows.count) bounds=\(boundsDesc) lock=\(maskName(AppDelegate.orientationLock))"
+        )
     }
 
     private static func retryOrientation(_ mask: UIInterfaceOrientationMask,
@@ -242,21 +421,17 @@ enum PlayerOrientation {
         scene.effectiveGeometry.interfaceOrientation
     }
 
+    /// 递归刷新整条 VC 链（包含 presentedViewController 与 children），确保 fullScreenCover + 嵌入容器全员重查方向
     private static func refreshControllers(in scene: UIWindowScene) {
+        var visited = Set<ObjectIdentifier>()
+        func refreshTree(_ vc: UIViewController) {
+            guard visited.insert(ObjectIdentifier(vc)).inserted else { return }
+            vc.setNeedsUpdateOfSupportedInterfaceOrientations()
+            for child in vc.children { refreshTree(child) }
+            if let presented = vc.presentedViewController { refreshTree(presented) }
+        }
         for window in scene.windows {
-            var controller = window.rootViewController
-            while let current = controller {
-                current.setNeedsUpdateOfSupportedInterfaceOrientations()
-                if let nav = current as? UINavigationController,
-                   let top = nav.topViewController {
-                    top.setNeedsUpdateOfSupportedInterfaceOrientations()
-                }
-                if let tab = current as? UITabBarController,
-                   let selected = tab.selectedViewController {
-                    selected.setNeedsUpdateOfSupportedInterfaceOrientations()
-                }
-                controller = current.presentedViewController
-            }
+            if let root = window.rootViewController { refreshTree(root) }
         }
     }
 
