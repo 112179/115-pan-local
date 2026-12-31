@@ -2953,6 +2953,7 @@ final class PlaybackController: ObservableObject {
 /// 画面的缩放和位置跟着旋转一起变化，而不是旋转开始的瞬间直接跳到竖屏的大小。
 struct PlayerVideoSurface: UIViewControllerRepresentable {
     @ObservedObject var playback: PlaybackController
+    var containerSize: CGSize = .zero
 
     func makeUIViewController(context: Context) -> PlayerVideoViewController {
         let controller = PlayerVideoViewController()
@@ -2969,8 +2970,12 @@ struct PlayerVideoSurface: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: PlayerVideoViewController, context: Context) {
-        // 播放状态每秒会刷新好几次，这里只在比例真的变了时才重新摆画面
-        controller.setVideo(aspect: playback.displayAspect.map { CGFloat($0) }, stretch: playback.aspect == .stretch)
+        // 显示比例、拉伸模式或外层容器尺寸任一变化时同步画面几何（伪横屏不触发 viewWillTransition）
+        controller.setVideo(
+            aspect: playback.displayAspect.map { CGFloat($0) },
+            stretch: playback.aspect == .stretch,
+            containerSize: containerSize
+        )
     }
 }
 
@@ -3008,6 +3013,8 @@ final class PlayerVideoViewController: UIViewController {
     private var stretch = false
     /// 每次摆好位置后报告：视频那一块、整块画面图层各自在容器里的位置
     var onGeometry: ((CGRect, CGRect) -> Void)?
+    private var expectedContainerSize = CGSize.zero
+    private var lastLoggedGeo = ""
 
     override func loadView() {
         let container = UIView()
@@ -3024,19 +3031,44 @@ final class PlayerVideoViewController: UIViewController {
         view = container
     }
 
-    /// 视频的显示比例或「拉伸」模式变了：重新摆画面
-    func setVideo(aspect: CGFloat?, stretch: Bool) {
-        guard aspect != videoAspect || stretch != self.stretch else { return }
+    /// 视频显示比例、拉伸模式或外层容器尺寸任一变化时均重算几何（修复伪横屏下不触发 viewWillTransition 且比例不变导致早退的问题）
+    func setVideo(aspect: CGFloat?, stretch: Bool, containerSize: CGSize = .zero) {
+        let aspectChanged = aspect != videoAspect || stretch != self.stretch
+        let hasValidContainer = containerSize.width > 0 && containerSize.height > 0
+        let sizeChanged = hasValidContainer
+            && (abs(containerSize.width - expectedContainerSize.width) > 0.5
+                || abs(containerSize.height - expectedContainerSize.height) > 0.5)
+        guard aspectChanged || sizeChanged else { return }
         videoAspect = aspect
         self.stretch = stretch
+        if hasValidContainer {
+            expectedContainerSize = containerSize
+        }
         guard isViewLoaded, !transitioning else { return }
-        applyGeometry(in: view.bounds.size)
+        applyGeometry(in: resolvedContainerSize(requestLayoutOnMismatch: true))
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard !transitioning else { return }
-        applyGeometry(in: view.bounds.size)
+        applyGeometry(in: resolvedContainerSize(requestLayoutOnMismatch: false))
+    }
+
+    /// 优先采用 view.bounds.size（与 canvas.center 坐标系一致）；
+    /// 当 setVideo 收到新的 expectedContainerSize 且 view.bounds 尚未追上时标脏布局，
+    /// 避免在 viewDidLayoutSubviews 内反复 setNeedsLayout 引发空转。
+    private func resolvedContainerSize(requestLayoutOnMismatch: Bool) -> CGSize {
+        let boundsSize = view.bounds.size
+        if boundsSize.width > 0, boundsSize.height > 0 {
+            if requestLayoutOnMismatch,
+               expectedContainerSize.width > 0, expectedContainerSize.height > 0,
+               (abs(boundsSize.width - expectedContainerSize.width) > 1
+                || abs(boundsSize.height - expectedContainerSize.height) > 1) {
+                view.setNeedsLayout()
+            }
+            return boundsSize
+        }
+        return expectedContainerSize
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
@@ -3060,8 +3092,17 @@ final class PlayerVideoViewController: UIViewController {
     private func applyGeometry(in container: CGSize) {
         guard container.width > 0, container.height > 0 else { return }
         if renderSize == .zero {
-            let screen = view.window?.screen.bounds.size ?? UIScreen.main.bounds.size
-            let reference = screen.width > 0 && screen.height > 0 ? screen : container
+            // 优先使用实际窗口 bounds（兼容 Gnoix 多任务浮窗），避免按物理全屏建画布导致浮窗横屏二次缩放
+            let windowSize = view.window?.bounds.size ?? .zero
+            let screenSize = view.window?.screen.bounds.size ?? UIScreen.main.bounds.size
+            let reference: CGSize
+            if windowSize.width > 0, windowSize.height > 0 {
+                reference = windowSize
+            } else if screenSize.width > 0, screenSize.height > 0 {
+                reference = screenSize
+            } else {
+                reference = container
+            }
             renderSize = CGSize(width: max(reference.width, reference.height), height: min(reference.width, reference.height))
             canvas.bounds = CGRect(origin: .zero, size: renderSize)
         }
@@ -3081,6 +3122,14 @@ final class PlayerVideoViewController: UIViewController {
         pictureInPictureLayer.frame = stillHost.bounds
         CATransaction.commit()
         onGeometry?(stillHost.frame, canvas.frame)
+
+        // 节流诊断日志：核对容器、视图、画布、缩放与 drawable 尺寸
+        let d = metalLayer.drawableSize
+        let geo = "c=\(Int(container.width))x\(Int(container.height)) vb=\(Int(view.bounds.width))x\(Int(view.bounds.height)) exp=\(Int(expectedContainerSize.width))x\(Int(expectedContainerSize.height)) r=\(Int(renderSize.width))x\(Int(renderSize.height)) s=\(String(format: "%.2f", placement.scaleX))x\(String(format: "%.2f", placement.scaleY)) draw=\(Int(d.width))x\(Int(d.height))"
+        if geo != lastLoggedGeo {
+            lastLoggedGeo = geo
+            DebugLog.shared.recordOrientation("video_geo", geo)
+        }
     }
 }
 

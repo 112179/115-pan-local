@@ -367,12 +367,18 @@ struct PlaybackControlsView: View {
         // 外层读系统安全区；里层铺满整块屏幕（含安全区）拿到真实的屏幕大小。
         // 播放器在独立窗口里，横竖屏就是窗口的真实方向：宽大于高就是横屏。
         GeometryReader { geometry in
-            let systemInsets = orientationState.isPseudoLandscape
+            let isPseudo = orientationState.isPseudoLandscape
+            let systemInsets = isPseudo
                 ? orientationState.pseudoSafeAreaInsets
                 : geometry.safeAreaInsets
             GeometryReader { full in
-                let landscape = full.size.width > full.size.height
-                let layoutSize = full.size
+                // 防御性不变量：伪横屏下保证 layoutSize 必为横屏宽高、landscape 必为 true，
+                // 杜绝首帧/安全区过渡期误入竖屏 infoPage（标题、文件信息、小窗）被 90° 横转
+                let rawSize = full.size
+                let layoutSize = (isPseudo && rawSize.width <= rawSize.height)
+                    ? CGSize(width: rawSize.height, height: rawSize.width)
+                    : rawSize
+                let landscape = isPseudo || layoutSize.width > layoutSize.height
                 let insets = Self.layoutInsets(landscape: landscape, system: systemInsets)
                 ZStack(alignment: .top) {
                     if landscape {
@@ -386,7 +392,8 @@ struct PlaybackControlsView: View {
                         if !landscape { Color.black.frame(height: insets.top) }
                         // 画面区永远是深色：浅色模式下也不会变成白色的控制按钮
                         videoLayer(landscape: landscape, insets: insets, width: layoutSize.width,
-                                   inlineHeight: inlineVideoHeight(in: layoutSize))
+                                   inlineHeight: inlineVideoHeight(in: layoutSize),
+                                   fullHeight: layoutSize.height)
                             .environment(\.colorScheme, .dark)
                             .foregroundStyle(Color.white)
                         if !landscape { infoPage(bottomInset: insets.bottom) }
@@ -1768,7 +1775,8 @@ struct PlaybackControlsView: View {
     // MARK: 视频层（竖屏小窗 / 横屏全屏）
 
     @ViewBuilder
-    private func videoLayer(landscape: Bool, insets: EdgeInsets, width: CGFloat, inlineHeight: CGFloat) -> some View {
+    private func videoLayer(landscape: Bool, insets: EdgeInsets, width: CGFloat, inlineHeight: CGFloat, fullHeight: CGFloat) -> some View {
+        let videoSize = CGSize(width: width, height: landscape ? fullHeight : inlineHeight)
         // 横屏顶栏下移了一行状态的高度，手势提示跟着下移，不压住正中的时间
         let hudInsets = landscape
             ? EdgeInsets(top: insets.top + Self.landscapeStatusShift, leading: insets.leading,
@@ -1780,7 +1788,8 @@ struct PlaybackControlsView: View {
             : min(280, max(180, width - 32))
         ZStack {
             Theme.playerBackground
-            PlayerVideoSurface(playback: playback)
+            PlayerVideoSurface(playback: playback, containerSize: videoSize)
+                .frame(width: videoSize.width, height: videoSize.height)
                 .allowsHitTesting(false)
             if playback.pictureInPictureActive {
                 VStack(spacing: 10) {

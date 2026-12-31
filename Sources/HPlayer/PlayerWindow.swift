@@ -982,13 +982,16 @@ extension EnvironmentValues {
 }
 
 /// 纯 UIKit 旋转容器（零 SwiftUI .rotationEffect，零新增非弱 SwiftUICore 符号）。
-/// 当系统/宿主拒绝真实转屏（Code=101）时，通过交换子 UIHostingController 的 bounds (H×W)
-/// 并施加 CGAffineTransform(rotationAngle: ±π/2) 实现完整横屏全屏播放。
+/// 当系统/宿主拒绝真实转屏（Code=101）时，仅对纯 UIView 隔离层 rotationStageView 施加
+/// CGAffineTransform(rotationAngle: ±π/2) 与横屏 bounds (H×W)，保持 hostingController.view
+/// 始终 transform == .identity 且 frame == bounds，避免 _UIHostingView 安全区与子 Representable 失步。
 final class PlayerRotatableContainerViewController: UIViewController {
+    private let rotationStageView = UIView()
     private let hostingController: UIHostingController<AnyView>
     private var pseudoAngle: CGFloat = 0
     private var cancellable: AnyCancellable?
     private var lastPublishedInsets = EdgeInsets()
+    private var lastLoggedLayout = ""
 
     init(rootView: AnyView) {
         self.hostingController = UIHostingController(rootView: rootView)
@@ -1007,13 +1010,24 @@ final class PlayerRotatableContainerViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
         view.clipsToBounds = true
+        viewRespectsSystemMinimumLayoutMargins = false
 
+        // 1. 中间纯 UIView 隔离层：唯一承载 CGAffineTransform(rotationAngle:) 的节点
+        rotationStageView.backgroundColor = .black
+        rotationStageView.clipsToBounds = true
+        rotationStageView.translatesAutoresizingMaskIntoConstraints = true
+        rotationStageView.autoresizingMask = []
+        rotationStageView.insetsLayoutMarginsFromSafeArea = false
+        view.addSubview(rotationStageView)
+
+        // 2. hostingController.view 始终保持 transform == .identity，且 frame == bounds == rotationStageView.bounds
         addChild(hostingController)
         hostingController.view.backgroundColor = .clear
-        // 由 viewDidLayoutSubviews 直接管理 bounds/center/transform，关闭 autoresizing 避免与非单位矩阵冲突
         hostingController.view.translatesAutoresizingMaskIntoConstraints = true
-        hostingController.view.autoresizingMask = []
-        view.addSubview(hostingController.view)
+        hostingController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        hostingController.view.insetsLayoutMarginsFromSafeArea = false
+        hostingController.viewRespectsSystemMinimumLayoutMargins = false
+        rotationStageView.addSubview(hostingController.view)
         hostingController.didMove(toParent: self)
 
         pseudoAngle = PlayerOrientationState.shared.pseudoAngle
@@ -1039,18 +1053,34 @@ final class PlayerRotatableContainerViewController: UIViewController {
             return
         }
         pseudoAngle = angle
-        let apply = {
+        publishRotatedSafeAreaIfNeeded()
+
+        let applyTransformAndBounds = {
             self.layoutHostedView()
+            self.rotationStageView.layoutIfNeeded()
             self.hostingController.view.layoutIfNeeded()
         }
         if animated && view.window != nil && !UIAccessibility.isReduceMotionEnabled {
-            UIView.animate(withDuration: 0.25, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
-                apply()
-            }
+            UIView.animate(
+                withDuration: 0.25,
+                delay: 0,
+                options: [.curveEaseInOut, .allowUserInteraction],
+                animations: {
+                    applyTransformAndBounds()
+                },
+                completion: { [weak self] _ in
+                    // 动画落定后补一次非动画布局同步，确保 SwiftUI 异步提交后的 PlayerVideoViewController 拿到最终 H×W bounds
+                    guard let self else { return }
+                    self.layoutHostedView()
+                    self.hostingController.view.setNeedsLayout()
+                    self.hostingController.view.layoutIfNeeded()
+                    self.logLayoutSnapshot("settled")
+                }
+            )
         } else {
-            apply()
+            applyTransformAndBounds()
+            logLayoutSnapshot("immediate")
         }
-        publishRotatedSafeAreaIfNeeded()
     }
 
     override func viewDidLayoutSubviews() {
@@ -1063,10 +1093,12 @@ final class PlayerRotatableContainerViewController: UIViewController {
         }
         layoutHostedView()
         publishRotatedSafeAreaIfNeeded()
+        logLayoutSnapshot("layout")
     }
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
+        updatePseudoSafeAreaNegation()
         publishRotatedSafeAreaIfNeeded()
     }
 
@@ -1075,9 +1107,63 @@ final class PlayerRotatableContainerViewController: UIViewController {
         guard size.width > 0, size.height > 0 else { return }
         let isPseudo = abs(pseudoAngle) > 0.01 && size.width <= size.height
         let targetSize = isPseudo ? CGSize(width: size.height, height: size.width) : size
-        hostingController.view.transform = isPseudo ? CGAffineTransform(rotationAngle: pseudoAngle) : .identity
-        hostingController.view.bounds = CGRect(origin: .zero, size: targetSize)
-        hostingController.view.center = CGPoint(x: size.width / 2, y: size.height / 2)
+
+        // 仅对纯 UIView 隔离层做旋转与 bounds/center 定位
+        rotationStageView.bounds = CGRect(origin: .zero, size: targetSize)
+        rotationStageView.center = CGPoint(x: size.width / 2, y: size.height / 2)
+        rotationStageView.transform = isPseudo ? CGAffineTransform(rotationAngle: pseudoAngle) : .identity
+
+        // hostingController.view 永远无旋转变换：transform == .identity 且 frame == bounds == (0, 0, targetSize)
+        if !hostingController.view.transform.isIdentity {
+            hostingController.view.transform = .identity
+        }
+        let targetFrame = CGRect(origin: .zero, size: targetSize)
+        if hostingController.view.frame != targetFrame {
+            hostingController.view.frame = targetFrame
+        }
+
+        updatePseudoSafeAreaNegation()
+    }
+
+    /// 抵消 UIKit 沿父 VC 链透传到子 hostingController 的残余安全区（伪横屏安全区由 pseudoSafeAreaInsets 精确提供；
+    /// 使用 UIKit iOS 11+ 原生 additionalSafeAreaInsets，避免引入 iOS 16.4+ SwiftUI safeAreaRegions 非弱符号）
+    private func updatePseudoSafeAreaNegation() {
+        let size = view.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        let isPseudo = abs(pseudoAngle) > 0.01 && size.width <= size.height
+        if isPseudo {
+            let parentSafe = hostingController.view.safeAreaInsets
+            let currentAdd = hostingController.additionalSafeAreaInsets
+            let inherited = UIEdgeInsets(
+                top: max(0, parentSafe.top - currentAdd.top),
+                left: max(0, parentSafe.left - currentAdd.left),
+                bottom: max(0, parentSafe.bottom - currentAdd.bottom),
+                right: max(0, parentSafe.right - currentAdd.right)
+            )
+            let negate = UIEdgeInsets(
+                top: inherited.top > 0 ? -inherited.top : 0,
+                left: inherited.left > 0 ? -inherited.left : 0,
+                bottom: inherited.bottom > 0 ? -inherited.bottom : 0,
+                right: inherited.right > 0 ? -inherited.right : 0
+            )
+            if abs(currentAdd.top - negate.top) > 0.5 || abs(currentAdd.left - negate.left) > 0.5
+                || abs(currentAdd.bottom - negate.bottom) > 0.5 || abs(currentAdd.right - negate.right) > 0.5 {
+                hostingController.additionalSafeAreaInsets = negate
+            }
+        } else if hostingController.additionalSafeAreaInsets != .zero {
+            hostingController.additionalSafeAreaInsets = .zero
+        }
+    }
+
+    private func logLayoutSnapshot(_ tag: String) {
+        let v = view.bounds.size
+        let s = rotationStageView.bounds.size
+        let h = hostingController.view.bounds.size
+        let hf = hostingController.view.frame.size
+        let msg = "\(tag) angle=\(Int((pseudoAngle * 180 / .pi).rounded())) vc=\(Int(v.width))x\(Int(v.height)) stage=\(Int(s.width))x\(Int(s.height)) hostB=\(Int(h.width))x\(Int(h.height)) hostF=\(Int(hf.width))x\(Int(hf.height)) hostId=\(hostingController.view.transform.isIdentity)"
+        guard msg != lastLoggedLayout else { return }
+        lastLoggedLayout = msg
+        DebugLog.shared.recordOrientation("layout", msg)
     }
 
     /// 计算容器在屏幕/窗口中的有效安全区，并按 pseudoAngle (+90°/-90°) 旋转映射给 SwiftUI 布局层
@@ -1139,12 +1225,28 @@ private struct PlayerRotatableContainer: UIViewControllerRepresentable {
     }
 }
 
+/// 独立轻量观察者：仅负责同步外层 fullScreenCover 的状态栏 / 底边手势 / Home 条，
+/// 避免每次 orientationState（pseudoAngle / pseudoSafeAreaInsets / hidesSystemOverlays）更新都触发
+/// PlayerRotatableContainer.updateUIViewController 重建 AnyView 并覆写 hostingController.rootView。
+private struct PlayerSystemChromeBridge: View {
+    @ObservedObject private var orientationState = PlayerOrientationState.shared
+
+    var body: some View {
+        Color.clear
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .statusBarHidden(orientationState.isFullscreenChrome)
+            .defersSystemGestures(on: orientationState.isFullscreenChrome ? .bottom : [])
+            .persistentSystemOverlays(orientationState.hidesSystemOverlays ? .hidden : .automatic)
+    }
+}
+
 private struct PlayerFullScreenCoverContent<Inner: View>: View {
     let landscape: Bool?
     let inner: () -> Inner
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var hostScheme
-    @ObservedObject private var orientationState = PlayerOrientationState.shared
 
     init(landscape: Bool?, @ViewBuilder inner: @escaping () -> Inner) {
         self.landscape = landscape
@@ -1152,21 +1254,22 @@ private struct PlayerFullScreenCoverContent<Inner: View>: View {
     }
 
     var body: some View {
-        PlayerRotatableContainer(
-            rootView: AnyView(
-                inner()
-                    .hudHost(.player)
-                    .environment(\.colorScheme, hostScheme)
-                    // 显式桥接外层 fullScreenCover 的 dismiss，使 LocalPlayerView.closePlayer() 正常关闭
-                    .environment(\.dismissPlayerWindow, { dismiss() })
-            ),
-            colorScheme: hostScheme
-        )
-        .ignoresSafeArea()
-        // 把状态栏 / 底边手势延迟 / Home 指示条同步挂在 fullScreenCover 外层宿主上
-        .statusBarHidden(orientationState.isFullscreenChrome)
-        .defersSystemGestures(on: orientationState.isFullscreenChrome ? .bottom : [])
-        .persistentSystemOverlays(orientationState.hidesSystemOverlays ? .hidden : .automatic)
+        ZStack {
+            PlayerRotatableContainer(
+                rootView: AnyView(
+                    inner()
+                        .hudHost(.player)
+                        .environment(\.colorScheme, hostScheme)
+                        // 显式桥接外层 fullScreenCover 的 dismiss，使 LocalPlayerView.closePlayer() 正常关闭
+                        .environment(\.dismissPlayerWindow, { dismiss() })
+                ),
+                colorScheme: hostScheme
+            )
+            .ignoresSafeArea()
+
+            // 把状态栏 / 底边手势延迟 / Home 指示条同步隔离在独立兄弟视图上
+            PlayerSystemChromeBridge()
+        }
         .onAppear {
             PlayerWindowController.shared.enterInWindowPlayback(
                 landscape: landscape ?? PlayerWindowController.startsInLandscape
