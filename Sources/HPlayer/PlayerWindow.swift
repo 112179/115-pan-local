@@ -324,8 +324,6 @@ final class PlayerWindowController {
     /// 方向控制直接委托给 v1.10.9 已验证的 `PlayerOrientation`。
     func enterInWindowPlayback(landscape: Bool) {
         abandonExit()
-        // 每次重新打开播放页确保伪横屏初始关闭（不清除 deniedSceneID 缓存）
-        PlayerOrientationState.shared.exitPseudoLandscape()
         inWindowSessionActive = true
         inWindowSessionID += 1
         blackCutAt = nil
@@ -360,11 +358,10 @@ final class PlayerWindowController {
         }
         // 仍有独立 PlayerWindow（或退场黑屏窗口）接管方向时，不越权改动全局锁
         guard window == nil, exitingWindow == nil else { return }
-        let wasPseudo = PlayerOrientationState.shared.isPseudoLandscape
         let needForce = PlayerOrientation.isLandscape
-        guard wasActive || needForce || wasPseudo || AppDelegate.orientationLock != .portrait else { return }
-        DebugLog.shared.recordOrientation("exit", "forcePortrait=\(needForce) wasPseudo=\(wasPseudo)")
-        PlayerOrientation.resetOnExit(forcePortrait: needForce)
+        guard wasActive || needForce || AppDelegate.orientationLock != .portrait else { return }
+        DebugLog.shared.recordOrientation("exit", "forcePortrait=\(needForce)")
+        PlayerOrientation.apply(.portrait, force: needForce)
     }
 
     private func beginInWindowDeviceOrientation() {
@@ -407,12 +404,6 @@ final class PlayerWindowController {
     @discardableResult
     func willClose() -> Bool {
         if window == nil {
-            if PlayerOrientationState.shared.isPseudoLandscape && !PlayerOrientation.isLandscape {
-                // 伪横屏关闭：保持当前旋转完成 300ms closeFade 淡出，避免退出动画期间突然竖回来；
-                // 真正复位放在 onDisappear -> exitInWindowPlayback()
-                AppDelegate.orientationLock = .portrait
-                return false
-            }
             // fullScreenCover 模式：委托 PlayerOrientation 切回竖屏；
             // 返回 false 让播放页走 310ms 淡出遮挡转竖屏后再 dismiss()，与 v1.10.9 时序一致。
             exitInWindowPlayback()

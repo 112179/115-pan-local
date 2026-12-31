@@ -322,7 +322,6 @@ struct PlaybackControlsView: View {
     @StateObject private var diagnosticsCopier = CopyFeedback()
     /// 播放器窗口当前是不是横屏（给状态栏和系统手势用，它们在 GeometryReader 外面）
     @State private var isLandscapeWindow = !PlayerWindowController.usesFullScreenCover && PlayerWindowController.startsInLandscape
-    @ObservedObject private var orientationState = PlayerOrientationState.shared
     /// 正在柔和关闭：整个播放页淡出并轻轻缩小
     @State private var closeFade = false
     @State private var infoTab: PlayerInfoTab = .intro
@@ -352,26 +351,6 @@ struct PlaybackControlsView: View {
         return EdgeInsets(top: 0, leading: system.leading, bottom: max(system.bottom, 20), trailing: system.trailing)
     }
 
-    /// 伪横屏旋转安全区映射：确保灵动岛与 Home 条在旋转后落到左右两侧而非上下
-    private static func rotatedSafeAreaInsets(_ system: EdgeInsets, angle: Double) -> EdgeInsets {
-        if angle < 0 {
-            // -90°（逆时针）：物理 top(灵动岛) 落到右侧 trailing，物理 bottom(Home条) 落到左侧 leading
-            return EdgeInsets(
-                top: system.leading,
-                leading: system.bottom,
-                bottom: system.trailing,
-                trailing: system.top
-            )
-        }
-        // +90°（顺时针，landscapeRight 默认）：物理 top(灵动岛) 落到左侧 leading，物理 bottom(Home条) 落到右侧 trailing
-        return EdgeInsets(
-            top: system.trailing,
-            leading: system.top,
-            bottom: system.leading,
-            trailing: system.bottom
-        )
-    }
-
     private static let speedOptions: [Float] = [0.75, 1, 1.25, 1.5, 2, 3]
 
     /// 竖屏页面（信息区和面板）跟随的外观。播放器窗口本身固定深色，所以要问窗口控制器 App 实际是浅色还是深色；
@@ -389,102 +368,84 @@ struct PlaybackControlsView: View {
         GeometryReader { geometry in
             let systemInsets = geometry.safeAreaInsets
             GeometryReader { full in
-                let isRealLandscape = full.size.width > full.size.height
-                let isPseudoLandscape = orientationState.isPseudoLandscape && !isRealLandscape
-                let landscape = isRealLandscape || isPseudoLandscape
-                let layoutSize = isPseudoLandscape
-                    ? CGSize(width: full.size.height, height: full.size.width)
-                    : full.size
-                let effectiveSystemInsets = isPseudoLandscape
-                    ? Self.rotatedSafeAreaInsets(systemInsets, angle: orientationState.pseudoAngle)
-                    : systemInsets
-                let insets = Self.layoutInsets(landscape: landscape, system: effectiveSystemInsets)
-                ZStack {
-                    if isPseudoLandscape { Color.black }
-                    ZStack(alignment: .top) {
-                        if landscape {
-                            Theme.playerBackground
-                        } else {
-                            Theme.pageBackground
-                        }
+                let landscape = full.size.width > full.size.height
+                let layoutSize = full.size
+                let insets = Self.layoutInsets(landscape: landscape, system: systemInsets)
+                ZStack(alignment: .top) {
+                    if landscape {
+                        Theme.playerBackground
+                    } else {
+                        Theme.pageBackground
+                    }
 
-                        // 竖屏：上面是 16:9 的小窗播放器，下面是影片信息、选集和文件信息；横屏：画面铺满
-                        VStack(spacing: 0) {
-                            if !landscape { Color.black.frame(height: insets.top) }
-                            // 画面区永远是深色：浅色模式下也不会变成白色的控制按钮
-                            videoLayer(landscape: landscape, insets: insets, width: layoutSize.width,
-                                       inlineHeight: inlineVideoHeight(in: layoutSize),
-                                       useViewBoundsForEdges: isPseudoLandscape)
-                                .environment(\.colorScheme, .dark)
-                                .foregroundStyle(Color.white)
-                            if !landscape { infoPage(bottomInset: insets.bottom) }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        // 出画面后才知道视频比例：小窗从默认的 16:9 变到实际比例时顺滑过渡，下面的内容跟着让开
-                        .animation(reduceMotion ? nil : Motion.smooth, value: playback.displayAspect)
-                        // 竖屏快捷入口的菜单：贴着入口弹出，画在整页上面
-                        .overlayPreferenceValue(QuickAnchorKey.self) { anchors in
-                            if !landscape && !locked {
-                                quickMenuLayer(anchors, insets: insets)
-                            }
-                        }
-
-                        if showPortraitMore && !locked && !landscape {
-                            portraitMoreMenu(insets: insets)
-                                .zIndex(6)
-                        }
-
-                        // 横屏的选集是弹出层里的玻璃面板，这里只管竖屏的选集抽屉
-                        if showList && !locked && !landscape {
-                            playlistPanel(landscape: false, insets: insets)
-                                .zIndex(9)
-                        }
-
-                        if showsCastButton && showCastPicker {
-                            let descriptor = playback.castMediaDescriptor
-                            let airplayUnsupported = descriptor.map { !AirPlayCastController.isAirPlayNativelySupported(url: $0.url) } ?? false
-                            CastDevicePickerView(
-                                castManager: castManager,
-                                discovery: castManager.discovery,
-                                isLandscape: landscape,
-                                mediaTitle: title,
-                                isMKVOrUnsupportedAirPlay: airplayUnsupported,
-                                onSelectDLNA: { device in
-                                    guard let media = playback.castMediaDescriptor else { return }
-                                    Task { await castManager.castToDLNA(device, media: media) }
-                                },
-                                onPrepareAirPlay: {
-                                    guard let media = playback.castMediaDescriptor else { return false }
-                                    return await castManager.prepareAirPlay(media: media, fallbackResolver: onResolveAirPlayStream)
-                                },
-                                onClose: {
-                                    withAnimation(Motion.snappy) { showCastPicker = false }
-                                    castManager.cancelPendingAirPlay()
-                                    revealControls()
-                                }
-                            )
-                            .transition(.opacity)
-                            .zIndex(20)
+                    // 竖屏：上面是 16:9 的小窗播放器，下面是影片信息、选集和文件信息；横屏：画面铺满
+                    VStack(spacing: 0) {
+                        if !landscape { Color.black.frame(height: insets.top) }
+                        // 画面区永远是深色：浅色模式下也不会变成白色的控制按钮
+                        videoLayer(landscape: landscape, insets: insets, width: layoutSize.width,
+                                   inlineHeight: inlineVideoHeight(in: layoutSize))
+                            .environment(\.colorScheme, .dark)
+                            .foregroundStyle(Color.white)
+                        if !landscape { infoPage(bottomInset: insets.bottom) }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    // 出画面后才知道视频比例：小窗从默认的 16:9 变到实际比例时顺滑过渡，下面的内容跟着让开
+                    .animation(reduceMotion ? nil : Motion.smooth, value: playback.displayAspect)
+                    // 竖屏快捷入口的菜单：贴着入口弹出，画在整页上面
+                    .overlayPreferenceValue(QuickAnchorKey.self) { anchors in
+                        if !landscape && !locked {
+                            quickMenuLayer(anchors, insets: insets)
                         }
                     }
-                    // 横屏整页深色；竖屏信息区和面板跟随 App 外观（浅色 / 深色）
-                    .foregroundStyle(landscape ? Color.white : Color.primary)
-                    .tint(landscape ? Color.white : Theme.accent)
-                    .environment(\.colorScheme, landscape ? .dark : appScheme)
-                    .frame(width: layoutSize.width, height: layoutSize.height)
-                    .rotationEffect(isPseudoLandscape ? .degrees(orientationState.pseudoAngle) : .zero)
-                    .frame(width: full.size.width, height: full.size.height)
-                    .clipped()
+
+                    if showPortraitMore && !locked && !landscape {
+                        portraitMoreMenu(insets: insets)
+                            .zIndex(6)
+                    }
+
+                    // 横屏的选集是弹出层里的玻璃面板，这里只管竖屏的选集抽屉
+                    if showList && !locked && !landscape {
+                        playlistPanel(landscape: false, insets: insets)
+                            .zIndex(9)
+                    }
+
+                    if showsCastButton && showCastPicker {
+                        let descriptor = playback.castMediaDescriptor
+                        let airplayUnsupported = descriptor.map { !AirPlayCastController.isAirPlayNativelySupported(url: $0.url) } ?? false
+                        CastDevicePickerView(
+                            castManager: castManager,
+                            discovery: castManager.discovery,
+                            isLandscape: landscape,
+                            mediaTitle: title,
+                            isMKVOrUnsupportedAirPlay: airplayUnsupported,
+                            onSelectDLNA: { device in
+                                guard let media = playback.castMediaDescriptor else { return }
+                                Task { await castManager.castToDLNA(device, media: media) }
+                            },
+                            onPrepareAirPlay: {
+                                guard let media = playback.castMediaDescriptor else { return false }
+                                return await castManager.prepareAirPlay(media: media, fallbackResolver: onResolveAirPlayStream)
+                            },
+                            onClose: {
+                                withAnimation(Motion.snappy) { showCastPicker = false }
+                                castManager.cancelPendingAirPlay()
+                                revealControls()
+                            }
+                        )
+                        .transition(.opacity)
+                        .zIndex(20)
+                    }
                 }
+                // 横屏整页深色；竖屏信息区和面板跟随 App 外观（浅色 / 深色）
+                .foregroundStyle(landscape ? Color.white : Color.primary)
+                .tint(landscape ? Color.white : Theme.accent)
+                .environment(\.colorScheme, landscape ? .dark : appScheme)
+                .frame(width: layoutSize.width, height: layoutSize.height)
                 .opacity(closeFade ? 0 : 1)
                 .scaleEffect(closeFade ? 0.96 : 1)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: isPseudoLandscape)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsBoostPill)
                 // onChange 不管初始值：窗口没能转成横屏（系统拒绝）时，状态栏和系统手势也要按真实方向来
                 .onAppear { isLandscapeWindow = landscape }
-                .onChange(of: isRealLandscape) { real in
-                    if real { PlayerOrientation.clearPseudoLandscapeIfNeeded() }
-                }
                 .onChange(of: landscape) { isLandscape in
                     isLandscapeWindow = isLandscape
                     popover = nil
@@ -1796,8 +1757,7 @@ struct PlaybackControlsView: View {
     // MARK: 视频层（竖屏小窗 / 横屏全屏）
 
     @ViewBuilder
-    private func videoLayer(landscape: Bool, insets: EdgeInsets, width: CGFloat, inlineHeight: CGFloat,
-                            useViewBoundsForEdges: Bool = false) -> some View {
+    private func videoLayer(landscape: Bool, insets: EdgeInsets, width: CGFloat, inlineHeight: CGFloat) -> some View {
         // 横屏顶栏下移了一行状态的高度，手势提示跟着下移，不压住正中的时间
         let hudInsets = landscape
             ? EdgeInsets(top: insets.top + Self.landscapeStatusShift, leading: insets.leading,
@@ -1865,7 +1825,6 @@ struct PlaybackControlsView: View {
                     longPressDuration: 0.30,
                     allowSimultaneousPanWithLongPress: !boostLocked && gestureSettings.longPressExtra == .slideToSeek,
                     pinchEnabled: gestureSettings.pinchAction != .off,
-                    useViewBoundsForEdges: useViewBoundsForEdges,
                     onTap: handleSingleTap,
                     onDoubleTapAt: handleDoubleTap,
                     onBoost: setBoost,

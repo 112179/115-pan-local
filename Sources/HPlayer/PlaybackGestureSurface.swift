@@ -592,8 +592,6 @@ enum PlaybackPanResolver {
 final class PlaybackPanGestureRecognizer: UIGestureRecognizer {
     var bezelSideWidth: CGFloat = PlaybackGestureSurface.sideEdgeZone
     var bezelVerticalHeight: CGFloat = PlaybackGestureSurface.systemEdgeZone
-    /// 伪横屏下窗口本身仍是竖屏，改用旋转后局部 view.bounds 判断边缘防误触
-    var useViewBoundsForEdges: Bool = false
     var configurationAt: ((CGPoint, CGSize) -> PlaybackPanConfiguration?)?
     var onTouchDown: (() -> Void)?
 
@@ -810,11 +808,7 @@ final class PlaybackPanGestureRecognizer: UIGestureRecognizer {
         let pointInView = touch.location(in: view)
         touchOriginInView = pointInView
         lastTrackedLocationInView = pointInView
-        if useViewBoundsForEdges {
-            let bounds = view.bounds
-            startsAtSideEdge = abs(pointInView.x - bounds.midX) > bounds.width / 2 - PlaybackGestureSurface.sideEdgeZone
-            startsAtSystemEdge = abs(pointInView.y - bounds.midY) > bounds.height / 2 - PlaybackGestureSurface.systemEdgeZone
-        } else if let window = view.window {
+        if let window = view.window {
             let start = touch.location(in: window)
             startsAtSideEdge = abs(start.x - window.bounds.midX) > window.bounds.width / 2 - PlaybackGestureSurface.sideEdgeZone
             startsAtSystemEdge = abs(start.y - window.bounds.midY) > window.bounds.height / 2 - PlaybackGestureSurface.systemEdgeZone
@@ -832,14 +826,6 @@ final class PlaybackPanGestureRecognizer: UIGestureRecognizer {
     }
 
     private func isInBezelEdge(_ touch: UITouch, in view: UIView) -> Bool {
-        if useViewBoundsForEdges {
-            return Self.isBezelEdge(
-                pointInWindow: touch.location(in: view),
-                windowBounds: view.bounds,
-                sideWidth: bezelSideWidth,
-                verticalHeight: bezelVerticalHeight
-            )
-        }
         guard let window = view.window else { return false }
         return Self.isBezelEdge(
             pointInWindow: touch.location(in: window),
@@ -870,8 +856,6 @@ struct PlaybackGestureSurface: UIViewRepresentable {
     var allowSimultaneousPanWithLongPress: Bool = true
     /// 是否启用双指捏合手势
     var pinchEnabled: Bool = false
-    /// 伪横屏下窗口未真实旋转，边缘防误触与横屏判断改为读取局部 view.bounds
-    var useViewBoundsForEdges: Bool = false
 
     var onTap: () -> Void
     var onDoubleTap: () -> Void = {}
@@ -905,7 +889,6 @@ struct PlaybackGestureSurface: UIViewRepresentable {
         view.accessibilityLabel = "播放画面"
 
         let pan = PlaybackPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pan(_:)))
-        pan.useViewBoundsForEdges = useViewBoundsForEdges
         pan.configurationAt = { [weak coordinator = context.coordinator] origin, size in
             coordinator?.parent.panConfigurationAt?(origin, size)
         }
@@ -968,9 +951,6 @@ struct PlaybackGestureSurface: UIViewRepresentable {
         }
         if let pinch = context.coordinator.pinchRecognizer, pinch.isEnabled != pinchEnabled {
             pinch.isEnabled = pinchEnabled
-        }
-        if let pan = context.coordinator.panRecognizer, pan.useViewBoundsForEdges != useViewBoundsForEdges {
-            pan.useViewBoundsForEdges = useViewBoundsForEdges
         }
     }
 
@@ -1042,15 +1022,7 @@ struct PlaybackGestureSurface: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard let view = gestureRecognizer.view else { return true }
-            if parent.useViewBoundsForEdges {
-                return shouldReceiveTouch(
-                    for: gestureRecognizer,
-                    at: touch.location(in: view),
-                    windowBounds: view.bounds
-                )
-            }
-            guard let window = view.window else { return true }
+            guard let view = gestureRecognizer.view, let window = view.window else { return true }
             return shouldReceiveTouch(
                 for: gestureRecognizer,
                 at: touch.location(in: window),
